@@ -126,9 +126,12 @@ func WriteLintDiagnostics(w io.Writer, s *linter.Summary, rpc *RelPathCache) {
 		if r.Canceled || r.Passed || r.TimedOut {
 			continue
 		}
-		fmt.Fprintf(w, "%s:%d:%d: %s\n",
-			rpc.Get(r.Point.File), r.Point.Line, r.Point.Column, FormatFindingMessage(r))
+		writeLintLine(w, r, rpc)
 	}
+}
+
+func writeLintLine(w io.Writer, r linter.Result, rpc *RelPathCache) {
+	fmt.Fprintf(w, "%s:%d:%d: %s\n", rpc.Get(r.Point.File), r.Point.Line, r.Point.Column, FormatFindingMessage(r))
 }
 
 // WriteLintSummaryLine writes a concise 1-line completion summary to stderr.
@@ -238,22 +241,30 @@ func RoundedVerifiedRate(s *linter.Summary) float64 {
 
 // Reporter encapsulates mode-dependent output (lint, JSON, or GitHub Actions).
 type Reporter struct {
-	opts   Options
-	stdout io.Writer
-	stderr io.Writer
-	rpc    *RelPathCache
-	errors *writeErrors
+	opts            Options
+	stdout          io.Writer
+	stderr          io.Writer
+	rpc             *RelPathCache
+	errors          *writeErrors
+	stdoutTTY       bool
+	stderrTTY       bool
+	streamed        bool
+	progressVisible bool
+	started         time.Time
+	gaps            int
 }
 
 // NewReporter builds a Reporter for opts resolving file paths relative to baseDir.
 func NewReporter(opts Options, stdout, stderr io.Writer, baseDir string) *Reporter {
 	errs := &writeErrors{}
 	return &Reporter{
-		opts:   opts,
-		stdout: &checkedWriter{w: stdout, errors: errs},
-		stderr: &checkedWriter{w: stderr, errors: errs},
-		rpc:    NewRelPathCache(baseDir),
-		errors: errs,
+		opts:      opts,
+		stdout:    &checkedWriter{w: stdout, errors: errs},
+		stderr:    &checkedWriter{w: stderr, errors: errs},
+		rpc:       NewRelPathCache(baseDir),
+		errors:    errs,
+		stdoutTTY: isTerminal(stdout),
+		stderrTTY: isTerminal(stderr),
 	}
 }
 
@@ -289,13 +300,13 @@ func (r *Reporter) NoChecks() {
 	}
 }
 
-// ProgressFunc returns a per-check streaming callback when -v is active.
+// ProgressFunc returns a per-check streaming callback for lint and verbose JSON output.
 func (r *Reporter) ProgressFunc() linter.ProgressFunc {
-	if !r.opts.Verbose {
-		return nil
-	}
 	switch r.opts.EffectiveFormat() {
 	case FormatJSON:
+		if !r.opts.Verbose {
+			return nil
+		}
 		enc := NewJSONEncoder(r.stdout)
 		return func(res linter.Result, done, total int) {
 			enc.Encode(ToJSONResult(res, r.rpc))
@@ -303,8 +314,21 @@ func (r *Reporter) ProgressFunc() linter.ProgressFunc {
 	case FormatGitHub:
 		return nil
 	default:
+		if r.opts.Verbose {
+			return func(res linter.Result, done, total int) { WriteVerboseCheck(r.stdout, res, r.rpc) }
+		}
+		r.started = time.Now()
 		return func(res linter.Result, done, total int) {
-			WriteVerboseCheck(r.stdout, res, r.rpc)
+			r.streamed = true
+			if !res.Canceled && !res.Passed && !res.TimedOut && res.Err == nil {
+				r.gaps++
+			}
+			r.writeFinding(res)
+			if r.stderrTTY {
+				percent := 100 * done / total
+				fmt.Fprintf(r.stderr, "\r\033[2Koffby: %d/%d (%d%%) | gaps: %d | %s", done, total, percent, r.gaps, time.Since(r.started).Round(time.Millisecond))
+				r.progressVisible = true
+			}
 		}
 	}
 }
@@ -319,10 +343,32 @@ func (r *Reporter) Summary(s *linter.Summary) {
 		WriteLintSummaryLine(r.stderr, s)
 		r.recordError(AppendGitHubStepSummary(os.Getenv("GITHUB_STEP_SUMMARY"), s, r.rpc))
 	default:
-		if !r.opts.Verbose {
-			WriteLintDiagnostics(r.stdout, s, r.rpc)
+		r.clearProgress()
+		if !r.opts.Verbose && !r.streamed {
+			for _, res := range s.Results {
+				r.writeFinding(res)
+			}
 		}
 		WriteLintSummaryLine(r.stderr, s)
+		if !r.opts.Verbose && r.stderrTTY {
+			counts := make(map[string]int)
+			for _, res := range s.Results {
+				if !res.Canceled && !res.Passed && !res.TimedOut && res.Err == nil {
+					if rule := RuleID(res.Reason); rule != "" {
+						counts[rule]++
+					}
+				}
+			}
+			var parts []string
+			for _, rule := range []string{"boundary-miss", "weak-assertion", "uncovered", "no-tests"} {
+				if counts[rule] > 0 {
+					parts = append(parts, fmt.Sprintf("%s: %d", rule, counts[rule]))
+				}
+			}
+			if len(parts) > 0 {
+				fmt.Fprintf(r.stderr, "  %s\n", strings.Join(parts, ", "))
+			}
+		}
 	}
 }
 

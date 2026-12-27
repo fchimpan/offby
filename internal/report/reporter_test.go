@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/fchimpan/offby/internal/linter"
+	"go/token"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fchimpan/offby/internal/linter"
 )
 
 func TestReporter_InfoAlwaysUsesStderr(t *testing.T) {
@@ -87,9 +90,8 @@ func TestReporter_NoChecks_JSON(t *testing.T) {
 	}
 }
 
-func TestReporter_ProgressFunc_NonVerboseReturnsNil(t *testing.T) {
+func TestReporter_ProgressFunc_NonVerboseDataFormatsReturnNil(t *testing.T) {
 	for _, cfg := range []Options{
-		{},
 		{JSON: true},
 		{Format: FormatGitHub},
 	} {
@@ -97,6 +99,61 @@ func TestReporter_ProgressFunc_NonVerboseReturnsNil(t *testing.T) {
 		rep := NewReporter(cfg, &stdout, &stderr, "/")
 		if rep.ProgressFunc() != nil {
 			t.Errorf("format=%q non-verbose: ProgressFunc() should return nil", cfg.EffectiveFormat())
+		}
+	}
+}
+
+func TestReporter_LintStreamsAndDoesNotRepeat(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	rep := NewReporter(Options{}, &stdout, &stderr, "/")
+	pf := rep.ProgressFunc()
+	if pf == nil {
+		t.Fatal("expected lint progress callback")
+	}
+	gap := linter.Result{Point: linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: "< to <="}, Reason: linter.ReasonUncovered}
+	pf(linter.Result{Passed: true}, 1, 2)
+	if stdout.Len() != 0 {
+		t.Fatal("passed check produced output")
+	}
+	pf(gap, 2, 2)
+	want := "a.go:2:3: [uncovered] < to <= not caught\n"
+	if stdout.String() != want {
+		t.Fatalf("streamed output: %q", stdout.String())
+	}
+	rep.Summary(&linter.Summary{Total: 2, Passed: 1, Gaps: 1, Results: []linter.Result{gap}})
+	if stdout.String() != want {
+		t.Fatalf("summary repeated finding: %q", stdout.String())
+	}
+	if strings.Contains(stderr.String(), "\033") {
+		t.Fatal("ANSI output in pipe")
+	}
+}
+
+func TestReporter_InteractiveLint(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	rep := NewReporter(Options{}, &stdout, &stderr, "/")
+	rep.stdoutTTY, rep.stderrTTY = true, true
+	pf := rep.ProgressFunc()
+	gap := linter.Result{
+		Point:  linter.CheckPoint{File: "/a.go", Line: 2, Column: 5, Desc: "< to <=", SourceLine: "  x < y", Original: token.LSS},
+		Reason: linter.ReasonBoundaryMiss,
+		Boundary: &linter.Boundary{
+			LHS: "x", RHS: "y",
+			Less:  &linter.OperandPair{LHS: "1", RHS: "2"},
+			Tests: []linter.TestSite{{Test: "TestX", File: "/a_test.go", Line: 9}},
+		},
+	}
+	pf(linter.Result{Passed: true}, 1, 2)
+	pf(gap, 2, 2)
+	rep.Summary(&linter.Summary{Total: 2, Passed: 1, Gaps: 1, Results: []linter.Result{gap}})
+	for _, part := range []string{"a.go:2:5: [boundary-miss]", "  x < y\n    ^\n", "x == y never tested", "Observed: x = 1, y = 2", "Reached by: TestX a_test.go:9", "\n\n"} {
+		if !strings.Contains(stdout.String(), part) {
+			t.Errorf("missing %q in %q", part, stdout.String())
+		}
+	}
+	for _, part := range []string{"1/2 (50%)", "2/2 (100%)", "gaps: 1", "  boundary-miss: 1\n", "\r\033[2Koffby:"} {
+		if !strings.Contains(stderr.String(), part) {
+			t.Errorf("missing %q in %q", part, stderr.String())
 		}
 	}
 }
@@ -286,5 +343,71 @@ func TestCoverageJSONEmpty(t *testing.T) {
 	rep.Coverage(&linter.CoverageSummary{})
 	if got := buf.String(); !strings.Contains(got, `"boundary_coverage":null`) || !strings.Contains(got, `"results":[]`) {
 		t.Fatal(got)
+	}
+}
+
+func TestTerminalDetection(t *testing.T) {
+	device, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	for _, tc := range []struct {
+		ci, term string
+		want     bool
+	}{
+		{"", "xterm", true},
+		{"true", "xterm", false},
+		{"", "dumb", false},
+	} {
+		t.Setenv("CI", tc.ci)
+		t.Setenv("TERM", tc.term)
+		if got := isTerminal(device); got != tc.want {
+			t.Errorf("CI=%q TERM=%q: got %v, want %v", tc.ci, tc.term, got, tc.want)
+		}
+	}
+}
+
+func TestInteractiveSummaryWithoutGaps(t *testing.T) {
+	var stderr bytes.Buffer
+	rep := NewReporter(Options{}, io.Discard, &stderr, "/")
+	rep.stderrTTY = true
+	rep.Summary(&linter.Summary{Total: 1, Passed: 1})
+	if got := stderr.String(); got != "offby: 1 checks passed (0 gaps) in 0s\n" {
+		t.Fatal(got)
+	}
+}
+
+func TestInteractiveEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result linter.Result
+		want   string
+	}{
+		{"missing samples", linter.Result{Reason: linter.ReasonBoundaryMiss,
+			Boundary: &linter.Boundary{LHS: "age", RHS: "18"}},
+			"[boundary-miss] age == 18 never tested\n\n"},
+		{"missing flip", linter.Result{Reason: linter.ReasonWeakAssertion},
+			"[weak-assertion] changing == to != still passes\n  Hint: Check the return value or side effect.\n\n"},
+		{"flip with location", linter.Result{Reason: linter.ReasonWeakAssertion,
+			Flips: []linter.Flip{{Test: "TestAuth", File: "/auth_test.go", Line: 8}}},
+			"[weak-assertion] changing == to != still passes\n  Flipped in: TestAuth auth_test.go:8\n  Hint: Check the return value or side effect.\n\n"},
+		{"unnamed test", linter.Result{Reason: linter.ReasonWeakAssertion,
+			Flips: []linter.Flip{{File: "/auth_test.go", Line: 8}}},
+			"[weak-assertion] changing == to != still passes\n  Flipped in: auth_test.go:8\n  Hint: Check the return value or side effect.\n\n"},
+		{"unknown site", linter.Result{Reason: linter.ReasonWeakAssertion,
+			Flips: []linter.Flip{{Original: true}}},
+			"[weak-assertion] changing == to != still passes\n  Hint: Check the return value or side effect.\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			rep := NewReporter(Options{}, &out, io.Discard, "/")
+			rep.stdoutTTY = true
+			tc.result.Point = linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: "== to !="}
+			rep.ProgressFunc()(tc.result, 1, 1)
+			if got := out.String(); got != "a.go:2:3: "+tc.want {
+				t.Fatalf("got %q, want diagnostic ending with %q", got, tc.want)
+			}
+		})
 	}
 }
