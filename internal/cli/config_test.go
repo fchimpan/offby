@@ -12,10 +12,14 @@ func TestExitCode(t *testing.T) {
 	if got := ExitCode(nil); got != 0 {
 		t.Fatalf("ExitCode(nil) = %d, want 0", got)
 	}
-	for _, err := range []error{ErrGapsFound, ErrBaseline, ErrInterrupted} {
-		if got := ExitCode(err); got != 1 {
-			t.Fatalf("ExitCode(%v) = %d, want 1", err, got)
-		}
+	if got := ExitCode(ErrGapsFound); got != 1 {
+		t.Fatalf("ExitCode(ErrGapsFound) = %d, want 1", got)
+	}
+	if got := ExitCode(ErrInterrupted); got != 130 {
+		t.Fatalf("ExitCode(ErrInterrupted) = %d, want 130", got)
+	}
+	if got := ExitCode(ErrBaseline); got != 2 {
+		t.Fatalf("ExitCode(ErrBaseline) = %d, want 2", got)
 	}
 	if got := ExitCode(ErrInvalidConfig); got != 2 {
 		t.Fatalf("ExitCode(ErrInvalidConfig) = %d, want 2", got)

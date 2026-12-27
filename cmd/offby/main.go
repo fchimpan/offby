@@ -16,7 +16,10 @@ func main() {
 	defer stop()
 
 	if err := cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "offby: %v\n", err)
-		os.Exit(cli.ExitCode(err))
+		code := cli.ExitCode(err)
+		if code != 1 {
+			fmt.Fprintf(os.Stderr, "offby: %v\n", err)
+		}
+		os.Exit(code)
 	}
 }

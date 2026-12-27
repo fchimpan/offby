@@ -1010,3 +1010,45 @@ func TestCatch(t *testing.T) {
 		t.Errorf("expected survived=0 errors=0, got survived=%d errors=%d", summary.Gaps, summary.Errors)
 	}
 }
+
+func TestIssuesExitCode(t *testing.T) {
+	chdir(t, "../../testdata/project")
+	for _, tt := range []struct {
+		name string
+		args []string
+		want error
+	}{
+		{"default", nil, ErrGapsFound},
+		{"explicit one", []string{"-issues-exit-code=1"}, ErrGapsFound},
+		{"suppress gaps", []string{"-issues-exit-code=0"}, nil},
+		{"suppress threshold", []string{"-issues-exit-code=0", "-threshold=100"}, nil},
+		{"invalid", []string{"-issues-exit-code=2"}, ErrInvalidConfig},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			err := Run(context.Background(), append(tt.args, "./..."), &out, &stderr)
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("Run() = %v, want %v; stderr: %s", err, tt.want, &stderr)
+			}
+		})
+	}
+	var stderr bytes.Buffer
+	if err := Run(context.Background(), []string{"-issues-exit-code=0", "./..."}, failingWriter{}, &stderr); ExitCode(err) != 2 {
+		t.Fatalf("write failure = %v, want exit 2", err)
+	}
+}
+
+func TestEvaluateSummaryExitPrecedence(t *testing.T) {
+	for _, threshold := range []float64{0, 50} {
+		err := evaluateSummary(&linter.Summary{Total: 11, Passed: 9, Gaps: 1, Errors: 1}, threshold)
+		if !errors.Is(err, ErrChecks) || ExitCode(err) != 2 {
+			t.Errorf("threshold %v: %v", threshold, err)
+		}
+	}
+	if got := ExitCode(errors.Join(ErrGapsFound, ErrOutput)); got != 2 {
+		t.Errorf("gap and output exit = %d", got)
+	}
+	if got := ExitCode(errors.Join(ErrOutput, ErrInterrupted)); got != 130 {
+		t.Errorf("interrupted output exit = %d", got)
+	}
+}

@@ -25,6 +25,8 @@ var (
 	ErrBuild           = errors.New("build error")
 	ErrBaseline        = errors.New("baseline test run failed (tests fail unmodified)")
 	ErrInterrupted     = errors.New("interrupted")
+	ErrChecks          = errors.New("check execution failed")
+	ErrOutput          = errors.New("output error")
 )
 
 // Set via ldflags at build time; resolveVersion falls back to debug.ReadBuildInfo for go install.
@@ -34,12 +36,18 @@ var (
 	date    = "unknown"
 )
 
-// ExitCode maps a Run error to the process exit status (0, 1, or 2).
+// ExitCode maps a Run error to the process exit status.
 func ExitCode(err error) int {
 	if err == nil {
 		return 0
 	}
-	if errors.Is(err, ErrGapsFound) || errors.Is(err, ErrBaseline) || errors.Is(err, ErrInterrupted) {
+	if errors.Is(err, ErrInterrupted) {
+		return 130
+	}
+	if errors.Is(err, ErrOutput) || errors.Is(err, ErrChecks) || errors.Is(err, ErrBaseline) {
+		return 2
+	}
+	if errors.Is(err, ErrGapsFound) {
 		return 1
 	}
 	return 2
@@ -88,7 +96,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	jsonOutput := fs.Bool("json", false, "shorthand for -format json")
 	cover := fs.Bool("cover", false, "report boundary coverage and stop after baseline")
 	dryRun := fs.Bool("dry-run", false, "list discovered checks without running tests")
-	threshold := fs.Float64("threshold", 0, "minimum verified percentage (0-100); exit 1 if below (0 = any gap fails)")
+	issuesExitCode := fs.Int("issues-exit-code", 1, "exit code for test gaps or a missed threshold (0 or 1)")
+	threshold := fs.Float64("threshold", 0, "minimum verified percentage (0-100, 0 = any gap fails)")
 	skipErrPropagation := fs.Bool("skip-err-propagation", true, "skip simple error propagation patterns (if err != nil { return err })")
 	diffBase := fs.String("diff", "", "only lint lines changed relative to this git ref (e.g., origin/main)")
 
@@ -108,6 +117,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			timeoutExplicit = true
 		}
 	})
+
+	if *issuesExitCode != 0 && *issuesExitCode != 1 {
+		return fmt.Errorf("%w: -issues-exit-code must be 0 or 1, got %d", ErrInvalidConfig, *issuesExitCode)
+	}
 
 	if *showVersion {
 		v, c, d := resolveVersion()
@@ -143,7 +156,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Diff:               *diffBase,
 	}
 
-	return run(ctx, cfg, stdout, stderr)
+	err := run(ctx, cfg, stdout, stderr)
+	if *issuesExitCode == 0 && ExitCode(err) == 1 {
+		return nil
+	}
+	return err
 }
 
 func baselineErr(ctx context.Context, err error) error {
@@ -206,7 +223,7 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 	rep := report.NewReporter(cfg.ReportOptions(), stdout, stderr, cwd)
 	defer func() {
 		if err := rep.Err(); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("write output: %w", err))
+			retErr = errors.Join(retErr, fmt.Errorf("%w: write output: %w", ErrOutput, err))
 		}
 	}()
 
@@ -295,16 +312,16 @@ func evaluateSummary(summary *linter.Summary, threshold float64) error {
 	if summary.Canceled > 0 {
 		return ErrInterrupted
 	}
+	if summary.Errors > 0 {
+		return ErrChecks
+	}
 	if threshold > 0 {
-		if summary.Errors > 0 {
-			return ErrGapsFound
-		}
 		if report.CalcVerifiedRate(summary) < threshold {
 			return ErrGapsFound
 		}
 		return nil
 	}
-	if summary.Gaps > 0 || summary.Errors > 0 {
+	if summary.Gaps > 0 {
 		return ErrGapsFound
 	}
 	return nil

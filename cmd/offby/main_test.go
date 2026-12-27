@@ -14,8 +14,8 @@ func TestExitCodes(t *testing.T) {
 	}{
 		{nil, 0},
 		{cli.ErrGapsFound, 1},
-		{cli.ErrBaseline, 1},
-		{cli.ErrInterrupted, 1},
+		{cli.ErrBaseline, 2},
+		{cli.ErrInterrupted, 130},
 		{cli.ErrDiscovery, 2},
 		{cli.ErrBuild, 2},
 		{fmt.Errorf("wrapped: %w", cli.ErrDiscovery), 2},
