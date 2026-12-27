@@ -20,25 +20,28 @@ go install github.com/fchimpan/offby/cmd/offby@latest
 After writing or updating Go code or `*_test.go` files, run `offby` scoped to your diff or edited file:
 
 ```bash
-# Uncommitted & branch edits relative to HEAD or main
+# Uncommitted changes to implementation files
 offby -diff HEAD ./...
 
-# Single edited file
+# Branch changes relative to main
+offby -diff origin/main ./...
+
+# When only tests changed, target the implementation file or package
 offby path/to/file.go
 ```
 
-`stdout` emits one `file:line:col: [rule] ...` diagnostic per test gap and exits `0` with empty `stdout` when every check passes.
+Findings stream to stdout in completion order. Redirect stdout for one `file:line:col: [rule] ...` line per finding. By default, exit `0` means success, `1` means test gaps, `2` means verification failed, and `130` means interruption. Treat incomplete runs as inconclusive. Use `-issues-exit-code 0` for a report-only run. It preserves execution failures and interruptions.
 
 ### 2. Act on each lint rule
 
 | Rule | Meaning | Action |
 |---|---|---|
-| `[boundary-miss]` | Ordered comparison ran, never hit `a == b` | Open the named `TestXxx (file_test.go:line)` and add a test case exercising the exact boundary value reported in `(saw ...)` |
+| `[boundary-miss]` | Ordered comparison ran, never hit `a == b` | Add a case where the operands are equal in the named test. Observed values show the inputs already covered. |
 | `[weak-assertion]` | Comparison flipped (`true -> false` or `false -> true`) in the named `TestXxx (file_test.go:line)`, yet tests still passed | Strengthen the assertion in that test, **or** add `//offby:skip` if both outcomes are genuinely equivalent by design |
 | `[uncovered]` | No test executed the comparison | Add a test reaching that branch |
 | `[no-tests]` | Package has no `*_test.go` files | Create unit tests for the package |
 
-### 3. Pinpoint re-verify in milliseconds
+### 3. Recheck the affected lines
 
 After adding or strengthening a test case, re-verify the exact line or range instead of re-running the whole repository:
 

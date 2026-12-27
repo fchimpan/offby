@@ -11,7 +11,11 @@ Suppose `IsAdult` returns `age >= 18`. Tests for ages `10` and `25` reach **100%
 
 ```console
 $ offby .
-adult.go:4:13: [boundary-miss] >= to > not caught: boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (adult_test.go:8)
+adult.go:4:13: [boundary-miss] age == 18 never tested
+  return age >= 18
+             ^^
+  Observed: age = 10 / age = 25
+  Reached by: TestIsAdult adult_test.go:8
 ```
 
 Add `IsAdult(18)` to your test and re-verify that exact line in milliseconds:
@@ -52,7 +56,7 @@ Pre-built binaries for Linux, macOS, and Windows are available on the [Releases]
 
 ### 1. Audit boundary coverage in `1× go test` time (non-blocking)
 
-Run `-cover` on any Go codebase today. It executes each package's test suite **once**, reports every ordered comparison whose `a == b` boundary was missed, and exits `0`:
+Use `-cover` to run each package’s tests once and report missed boundaries. Gaps do not fail this audit.
 
 ```console
 $ offby -cover ./...
@@ -107,6 +111,9 @@ After editing Go code or tests, run `offby -diff HEAD ./...` and fix any `[bound
 # Lint all packages (prints file:line:col findings to stdout; exits 1 if gaps exist)
 offby ./...
 
+# Report gaps without failing CI. Execution errors still fail the job.
+offby -issues-exit-code 0 ./...
+
 # Pinpoint a single file, line, or line range while iterating
 offby pkg/calc/calc.go
 offby pkg/calc/calc.go:18
@@ -153,14 +160,27 @@ offby -format json ./...
 
 ### Example Output
 
-**Default (`-format lint`)** — `stdout` contains only clickable `file:line:col:` findings (empty when clean); `stderr` reports progress and a 1-line summary:
+**Default (`-format lint`)** prints each finding to stdout as its check finishes. Findings appear in completion order, which can vary between runs. Successful checks stay silent. In a terminal, offby shows the source and highlights the comparison. The progress line updates on stderr after each check. It shows the number of completed checks, the gap count, and elapsed time since verification started.
 
-```console
-$ offby ./...
+```text
+offby: 312/510 (61%) | gaps: 3 | 2m14s
+```
+
+When the run finishes, stderr shows the totals and a breakdown by rule.
+
+```text
+offby: 510 checks (494 passed, 16 gaps, 96.9% verified) in 5m14.044s
+  boundary-miss: 8, weak-assertion: 2, uncovered: 6
+```
+
+In CI, offby keeps the single-line diagnostics and omits the updating progress line.
+
+Redirect stdout to save one line per finding. For example, `offby ./... > findings.txt` produces a file like this:
+
+```text
 calc.go:5:12: [boundary-miss] >= to > not caught: boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (calc_test.go:11)
 calc.go:18:7: [weak-assertion] == to != not caught: flipped in TestCheckAccess (calc_test.go:24, true -> false), yet all tests still passed (missing assertion or equivalent condition)
 calc.go:24:9: [uncovered] < to <= not caught: no test executed this comparison
-offby: 4 checks (1 passed, 3 gaps, 25.0% verified) in 633ms
 ```
 
 **Verbose (`offby -v`)** — inspects every check (`PASS`, `FAIL`, `TIMEOUT`, `ERROR`), code snippet, caret, and captured `go test` output:
@@ -236,8 +256,9 @@ Positional arguments default to `./...` and accept Go package patterns (`./...`,
 | `-tags` | | Comma-separated build tags forwarded to `go list` and `go test` |
 | `-short` | `false` | Forward `-test.short` to test binaries |
 | `-workers` | `NumCPU` | Max concurrent package builds / test processes |
-| `-timeout` | `30s` | Per-check timeout ceiling (auto-scaled from baseline duration unless explicitly set) |
-| `-threshold` | `0` | Minimum verified % (`0`–`100`); `0` means any gap exits `1` |
+| `-timeout` | `30s` | Time limit per package baseline and per test process. Individual checks use a shorter adaptive limit when possible unless you set this flag. |
+| `-threshold` | `0` | Minimum verified % (`0`–`100`). At `0`, any gap fails the quality check. |
+| `-issues-exit-code` | `1` | Exit code for a failed quality check. Set to `0` to report gaps without failing CI. |
 | `-skip-err-propagation` | `true` | Skip idiomatic `if err != nil { return err }` propagation |
 | `-version` | | Print version and exit |
 
@@ -245,9 +266,16 @@ Positional arguments default to `./...` and accept Go package patterns (`./...`,
 
 | Code | Meaning |
 |---|---|
-| `0` | All selected checks passed (or met `-threshold`), `-cover` completed, `-dry-run` completed, or `0` eligible checks found |
-| `1` | Unverified test gaps found (below `-threshold`), check execution error, broken baseline test suite, or interrupted run |
-| `2` | Invalid configuration / target selector or project parse/build error |
+| `0` | Checks passed, met the threshold, or ran with `-issues-exit-code 0`. Also returned for successful `-cover`, `-dry-run`, or no eligible checks. |
+| `1` | Checks completed with gaps or a verified rate below the configured threshold. |
+| `2` | Invalid configuration, discovery or build failure, failed baseline, check execution error, or output error. |
+| `130` | Run interrupted, for example with Ctrl+C. |
+
+`-issues-exit-code 0` only changes status `1`. A baseline timeout prevents verification and returns `2`. A timeout during an individual comparison check counts as a detected change in the verified rate.
+
+For example, a run with 96.9% verified and no execution errors returns `0` with `-threshold 95` and `1` with `-threshold 98`. The threshold uses the unrounded rate.
+
+If the baseline times out, try `offby -timeout 3m ./...`. This gives each package baseline and each test process up to three minutes. The full run can take longer.
 
 ### JSON Output (`-format json` / `-json`)
 
