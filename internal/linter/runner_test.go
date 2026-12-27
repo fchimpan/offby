@@ -35,6 +35,9 @@ func main() {
 	if tf := os.Getenv("OFFBY_TESTS_FILE"); tf != "" && os.Getenv("OFFBY_STUB_WRITE_TESTS") != "" {
 		_ = os.WriteFile(tf, []byte(os.Getenv("OFFBY_STUB_WRITE_TESTS")), 0600)
 	}
+	if sf := os.Getenv("OFFBY_SITES_FILE"); sf != "" && os.Getenv("OFFBY_STUB_WRITE_SITES") != "" {
+		_ = os.WriteFile(sf, []byte(os.Getenv("OFFBY_STUB_WRITE_SITES")), 0600)
+	}
 	switch os.Getenv("OFFBY_STUB") {
 	case "pass":
 		os.Exit(0)
@@ -573,4 +576,42 @@ func TestVerifyBaseline_PopulatesReachedWhenTempDirSet(t *testing.T) {
 	if pkg.Reached == nil || pkg.Reached[1] || !pkg.Reached[2] {
 		t.Errorf("expected Reached={2:true}, got %v", pkg.Reached)
 	}
+
+	// Verify baseline.sites attaches Sites onto v2 BaselineHit entries (and safely ignores unknown IDs or v1 hits).
+	t.Run("attaches_sites_to_v2_baseline_hits", func(t *testing.T) {
+		t.Setenv("OFFBY_STUB_WRITE_SITES", "1\t1\tTestAdult\t/repo/adult_test.go\t18\n99\t1\tTestGhost\t/repo/ghost_test.go\t5\n")
+		td := t.TempDir()
+		buf := make([]byte, BaselineHeaderSize+BaselineSlotSize)
+		copy(buf, []byte{baselineMagicV2, 'O', 'F', 'B', 0, 0, 0, 0})
+		buf[BaselineHeaderSize+baselineSlotByteReached] = 1
+		if err := os.WriteFile(filepath.Join(td, "baseline.hits"), buf, 0600); err != nil {
+			t.Fatal(err)
+		}
+		p := &InstrumentedPackage{ImportPath: "example.com/v2sites", BinaryPath: stubBin, TempDir: td}
+		if err := VerifyBaseline(context.Background(), map[string]*InstrumentedPackage{p.ImportPath: p}, RunnerConfig{Workers: 1, Timeout: 5 * time.Second}); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Baseline[1].Sites) != 1 || p.Baseline[1].Sites[0].Test != "TestAdult" || p.Baseline[1].Sites[0].Line != 18 {
+			t.Fatalf("expected site attached to ID 1, got %+v", p.Baseline[1].Sites)
+		}
+		if _, exists := p.Baseline[99]; exists {
+			t.Fatalf("unknown ID 99 must not be inserted into p.Baseline: %+v", p.Baseline[99])
+		}
+	})
+
+	t.Run("ignores_sites_when_baseline_map_nil", func(t *testing.T) {
+		t.Setenv("OFFBY_STUB_WRITE_SITES", "1\t1\tTestAdult\t/repo/adult_test.go\t18\n")
+		td := t.TempDir()
+		// v1 baseline bitmap produces Reached != nil and Baseline == nil.
+		if err := os.WriteFile(filepath.Join(td, "baseline.hits"), []byte{1, 1}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		p := &InstrumentedPackage{ImportPath: "example.com/v1sites", BinaryPath: stubBin, TempDir: td}
+		if err := VerifyBaseline(context.Background(), map[string]*InstrumentedPackage{p.ImportPath: p}, RunnerConfig{Workers: 1, Timeout: 5 * time.Second}); err != nil {
+			t.Fatal(err)
+		}
+		if p.Baseline != nil {
+			t.Fatalf("v1 baseline must stay nil, got %+v", p.Baseline)
+		}
+	})
 }

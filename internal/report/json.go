@@ -55,6 +55,23 @@ type JSONSummary struct {
 	Results      []JSONResult `json:"results"`
 }
 
+// RelativizeBoundary returns b with any TestSite.File paths converted to
+// paths relative to rpc without mutating b in place.
+func RelativizeBoundary(b *linter.Boundary, rpc *RelPathCache) *linter.Boundary {
+	if b == nil || len(b.Tests) == 0 {
+		return b
+	}
+	cp := *b
+	cp.Tests = make([]linter.TestSite, len(b.Tests))
+	for i, s := range b.Tests {
+		if s.File != "" {
+			s.File = rpc.Get(s.File)
+		}
+		cp.Tests[i] = s
+	}
+	return &cp
+}
+
 // ToJSONResult converts a linter.Result into the JSON wire format.
 func ToJSONResult(r linter.Result, rpc *RelPathCache) JSONResult {
 	status := "gap"
@@ -68,7 +85,7 @@ func ToJSONResult(r linter.Result, rpc *RelPathCache) JSONResult {
 		status = "passed"
 	}
 	jr := JSONResult{
-		Boundary:    r.Boundary,
+		Boundary:    RelativizeBoundary(r.Boundary, rpc),
 		Status:      status,
 		File:        rpc.Get(r.Point.File),
 		Package:     r.Point.Package,

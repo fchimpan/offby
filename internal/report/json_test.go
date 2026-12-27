@@ -143,10 +143,25 @@ func TestWriteJSONSummary_Canceled(t *testing.T) {
 
 func TestJSONResultBoundary(t *testing.T) {
 	rpc := NewRelPathCache("/work")
-	result := linter.Result{Boundary: &linter.Boundary{Status: "boundary_miss", Hint: "hint", LHS: "x", RHS: "y", Less: &linter.OperandPair{LHS: "1", RHS: "2"}}}
+	origBoundary := &linter.Boundary{
+		Status: "boundary_miss",
+		Hint:   "hint",
+		LHS:    "x",
+		RHS:    "y",
+		Less:   &linter.OperandPair{LHS: "1", RHS: "2"},
+		Tests: []linter.TestSite{
+			{Test: "TestBoundary", File: "/work/sub/foo_test.go", Line: 21},
+			{Test: "TestNoFile", File: "", Line: 0},
+		},
+	}
+	result := linter.Result{Boundary: origBoundary}
 	b, err := json.Marshal(ToJSONResult(result, rpc))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Original Boundary slice must not be mutated in place.
+	if origBoundary.Tests[0].File != "/work/sub/foo_test.go" {
+		t.Fatalf("RelativizeBoundary mutated input Boundary.Tests in place: %+v", origBoundary.Tests)
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(b, &decoded); err != nil {
@@ -159,6 +174,20 @@ func TestJSONResultBoundary(t *testing.T) {
 	less, ok := boundary["less"].(map[string]any)
 	if !ok || less["lhs"] != "1" || less["rhs"] != "2" {
 		t.Fatalf("sample: %s", b)
+	}
+	testsArr, ok := boundary["tests"].([]any)
+	if !ok || len(testsArr) != 2 {
+		t.Fatalf("boundary.tests: %s", b)
+	}
+	firstSite, _ := testsArr[0].(map[string]any)
+	if firstSite["test"] != "TestBoundary" || firstSite["file"] != "sub/foo_test.go" || firstSite["line"] != float64(21) {
+		t.Fatalf("unexpected relativized test site: %v", firstSite)
+	}
+
+	// Boundary with empty Tests slice returns unchanged.
+	noSites := &linter.Boundary{Status: "covered"}
+	if got := RelativizeBoundary(noSites, rpc); got != noSites {
+		t.Errorf("expected pointer identity when Tests is empty")
 	}
 	b, err = json.Marshal(ToJSONResult(linter.Result{}, rpc))
 	if err != nil {

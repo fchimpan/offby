@@ -162,6 +162,52 @@ func TestFormatBoundaryMissHint(t *testing.T) {
 			},
 			want: "boundary x == 0.0 was never tested",
 		},
+		{
+			name: "with_single_test_call_site",
+			pt:   CheckPoint{Original: token.GEQ, LHSExpr: "age", RHSExpr: "18"},
+			hit: BaselineHit{
+				Reached: true, SawLT: true, SawGT: true, VaryLHS: true,
+				LTA: "10", LTB: "18", GTA: "25", GTB: "18",
+				Sites: []TestSite{{Test: "TestIsAdult", File: "/repo/pkg/adult_test.go", Line: 18}},
+			},
+			want: "boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (adult_test.go:18)",
+		},
+		{
+			name: "with_exact_three_sites_no_extra_suffix",
+			pt:   CheckPoint{Original: token.GTR, LHSExpr: "n", RHSExpr: "0"},
+			hit: BaselineHit{
+				Reached: true, SawLT: true, LTA: "-1", LTB: "0",
+				Sites: []TestSite{
+					{Test: "TestA", File: "/repo/a_test.go", Line: 10},
+					{Test: "TestB", File: "/repo/b_test.go", Line: 0},
+					{Test: "", File: "/repo/c_test.go", Line: 30},
+				},
+			},
+			want: "boundary n == 0 was never tested (saw n = -1) in TestA (a_test.go:10), TestB, c_test.go:30",
+		},
+		{
+			name: "with_four_sites_caps_at_three_with_more_count",
+			pt:   CheckPoint{Original: token.GTR, LHSExpr: "n", RHSExpr: "0"},
+			hit: BaselineHit{
+				Reached: true,
+				Sites: []TestSite{
+					{Test: "Test1", File: "/repo/t_test.go", Line: 1},
+					{Test: "Test2", File: "/repo/t_test.go", Line: 2},
+					{Test: "Test3", File: "/repo/t_test.go", Line: 3},
+					{Test: "Test4", File: "/repo/t_test.go", Line: 4},
+				},
+			},
+			want: "boundary n == 0 was never tested in Test1 (t_test.go:1), Test2 (t_test.go:2), Test3 (t_test.go:3) (+1 more)",
+		},
+		{
+			name: "with_empty_site_entries_omits_in_clause",
+			pt:   CheckPoint{Original: token.GTR, LHSExpr: "x", RHSExpr: "0.0"},
+			hit: BaselineHit{
+				Reached: true,
+				Sites:   []TestSite{{Test: "", File: "/repo/t_test.go", Line: 0}},
+			},
+			want: "boundary x == 0.0 was never tested",
+		},
 	}
 
 	for _, tc := range cases {
@@ -290,7 +336,10 @@ func TestRunInstrumented_BoundaryShortcutAndReasons(t *testing.T) {
 			Reached:    map[int]bool{1: true, 2: true},
 			Baseline: map[int]BaselineHit{
 				// ID 1: ordered comparison where a == b was NOT hit -> must skip binary and survive
-				1: {Reached: true, BoundaryHit: false, SawLT: true, LTA: "10", LTB: "18"},
+				1: {
+					Reached: true, BoundaryHit: false, SawLT: true, LTA: "10", LTB: "18",
+					Sites: []TestSite{{Test: "TestAge", File: "/x/lib_test.go", Line: 12}},
+				},
 				// ID 2: ordered comparison where a == b WAS hit -> must run binary and be killed
 				2: {Reached: true, BoundaryHit: true},
 				// ID 3: omitted (unreached) -> must skip binary with ReasonUncovered
@@ -306,8 +355,11 @@ func TestRunInstrumented_BoundaryShortcutAndReasons(t *testing.T) {
 		if s.Total != 3 || s.Passed != 1 || s.Gaps != 2 {
 			t.Fatalf("unexpected summary: %+v", s)
 		}
-		if s.Results[0].Reason != ReasonBoundaryMiss || !strings.Contains(s.Results[0].Hint, "age == 18") {
-			t.Errorf("ID 1 expected ReasonBoundaryMiss with hint, got reason=%q hint=%q", s.Results[0].Reason, s.Results[0].Hint)
+		if s.Results[0].Reason != ReasonBoundaryMiss || !strings.Contains(s.Results[0].Hint, "in TestAge (lib_test.go:12)") {
+			t.Errorf("ID 1 expected ReasonBoundaryMiss with test site hint, got reason=%q hint=%q", s.Results[0].Reason, s.Results[0].Hint)
+		}
+		if s.Results[0].Boundary == nil || len(s.Results[0].Boundary.Tests) != 1 || s.Results[0].Boundary.Tests[0].Test != "TestAge" {
+			t.Errorf("ID 1 expected Boundary.Tests populated, got %+v", s.Results[0].Boundary)
 		}
 		if !s.Results[1].Passed || s.Results[1].Reason != "" {
 			t.Errorf("ID 2 expected Killed with empty Reason, got %+v", s.Results[1])

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/fchimpan/offby/internal/linter"
 )
 
 func TestCoverageCLI(t *testing.T) {
@@ -29,7 +31,9 @@ func TestCoverageCLI(t *testing.T) {
 		Results  []struct {
 			Original string `json:"original"`
 			Boundary struct {
-				Status string `json:"status"`
+				Status string            `json:"status"`
+				Hint   string            `json:"hint"`
+				Tests  []linter.TestSite `json:"tests"`
 			} `json:"boundary"`
 		} `json:"results"`
 	}
@@ -44,6 +48,11 @@ func TestCoverageCLI(t *testing.T) {
 		statuses[result.Boundary.Status]++
 		if result.Original == "==" {
 			t.Fatal("equality included")
+		}
+		if result.Boundary.Status == "boundary_miss" {
+			if len(result.Boundary.Tests) != 1 || result.Boundary.Tests[0].Test != "TestHit" || result.Boundary.Tests[0].File != "lib_test.go" || !strings.Contains(result.Boundary.Hint, "in TestHit (lib_test.go:") {
+				t.Errorf("expected boundary_miss test site attribution in -cover JSON, got %+v", result.Boundary)
+			}
 		}
 	}
 	for _, status := range []string{"covered", "boundary_miss", "uncovered", "no_tests"} {

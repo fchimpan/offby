@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -56,6 +57,14 @@ func sameLiteralValue(expr, formatted string) bool {
 }
 
 func formatBoundaryMissHint(pt CheckPoint, hit BaselineHit) string {
+	base := formatBoundaryMissCore(pt, hit)
+	if sites := formatTestSites(hit.Sites); sites != "" {
+		return base + " in " + sites
+	}
+	return base
+}
+
+func formatBoundaryMissCore(pt CheckPoint, hit BaselineHit) string {
 	lhs := cleanOperandExpr(pt.LHSExpr, "LHS")
 	rhs := cleanOperandExpr(pt.RHSExpr, "RHS")
 
@@ -118,6 +127,36 @@ func formatBoundaryMissHint(pt CheckPoint, hit BaselineHit) string {
 	return fmt.Sprintf("boundary %s == %s was never tested", lhs, rhs)
 }
 
+func formatTestSites(sites []TestSite) string {
+	if len(sites) == 0 {
+		return ""
+	}
+	limit := min(len(sites), maxHintFlipSites)
+	parts := make([]string, 0, limit)
+	for _, s := range sites[:limit] {
+		loc := ""
+		if s.File != "" && s.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", filepath.Base(s.File), s.Line)
+		}
+		switch {
+		case s.Test != "" && loc != "":
+			parts = append(parts, fmt.Sprintf("%s (%s)", s.Test, loc))
+		case s.Test != "":
+			parts = append(parts, s.Test)
+		case loc != "":
+			parts = append(parts, loc)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	out := strings.Join(parts, ", ")
+	if extra := len(sites) - limit; extra > 0 {
+		out += fmt.Sprintf(" (+%d more)", extra)
+	}
+	return out
+}
+
 const maxHintFlipSites = 3
 
 func formatWeakAssertionHint(pt CheckPoint, flips []Flip) string {
@@ -155,13 +194,7 @@ func classifyBoundaryFlipValues(lhs, rhs string, flips []Flip) (sharedVal string
 		if f.Value == "" {
 			continue
 		}
-		found := false
-		for _, u := range unique {
-			if u == f.Value {
-				found = true
-				break
-			}
-		}
+		found := slices.Contains(unique, f.Value)
 		if !found {
 			unique = append(unique, f.Value)
 		}

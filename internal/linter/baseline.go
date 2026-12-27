@@ -1,5 +1,11 @@
 package linter
 
+import (
+	"slices"
+	"strconv"
+	"strings"
+)
+
 const (
 	// BaselineHeaderSize is the byte offset where per-ID slots begin in v2 baseline files.
 	// Bytes 0..3 hold the magic [2, 'O', 'F', 'B']; byte 4 is a write-once poison flag
@@ -30,19 +36,28 @@ const (
 	baselineSlotByteVaryRHS  = 5
 )
 
+// TestSite identifies a test function and source line in *_test.go that
+// exercised an ordered comparison without hitting its equality boundary.
+type TestSite struct {
+	Test string `json:"test,omitempty"`
+	File string `json:"file,omitempty"`
+	Line int    `json:"line,omitempty"`
+}
+
 // BaselineHit captures runtime telemetry observed for one check point during VerifyBaseline.
 type BaselineHit struct {
 	Reached     bool
-	BoundaryHit bool   // ordered comparison observed a == b (or constant ordered check had LHS == RHS)
-	SawLT       bool   // ordered comparison observed a < b
-	SawGT       bool   // ordered comparison observed a > b
-	VaryLHS     bool   // ordered comparison observed >= 2 distinct LHS values
-	VaryRHS     bool   // ordered comparison observed >= 2 distinct RHS values
-	CallBound   uint64 // strict power-of-2 upper bound on total baseline executions of this site
-	LTA         string // formatted LHS of closest observed a < b sample
-	LTB         string // formatted RHS of closest observed a < b sample
-	GTA         string // formatted LHS of closest observed a > b sample
-	GTB         string // formatted RHS of closest observed a > b sample
+	BoundaryHit bool       // ordered comparison observed a == b (or constant ordered check had LHS == RHS)
+	SawLT       bool       // ordered comparison observed a < b
+	SawGT       bool       // ordered comparison observed a > b
+	VaryLHS     bool       // ordered comparison observed >= 2 distinct LHS values
+	VaryRHS     bool       // ordered comparison observed >= 2 distinct RHS values
+	CallBound   uint64     // strict power-of-2 upper bound on total baseline executions of this site
+	LTA         string     // formatted LHS of closest observed a < b sample
+	LTB         string     // formatted RHS of closest observed a < b sample
+	GTA         string     // formatted LHS of closest observed a > b sample
+	GTB         string     // formatted RHS of closest observed a > b sample
+	Sites       []TestSite // test call sites that produced the closest non-boundary samples
 }
 
 // ParseBaselineHits decodes a baseline hit file written by offby_runtime.go.
@@ -122,4 +137,97 @@ func readSlotString(slot []byte, pos int) string {
 		return ""
 	}
 	return string(slot[pos+1 : pos+1+n])
+}
+
+// ParseBaselineSites decodes an append-only baseline sample call-site file
+// written by offby_runtime.go. Each line has the tab-separated format:
+//
+//	<checkID>\t<kind:0=first|1=lt|2=gt>\t<test>\t<file>\t<line>
+//
+// For each check ID, the latest call site recorded for LT and GT samples is
+// retained (falling back to the first observed call site when neither LT nor
+// GT matched, e.g. NaN-only float comparisons), deduplicated in order.
+func ParseBaselineSites(data []byte) map[int][]TestSite {
+	if len(data) == 0 {
+		return nil
+	}
+	type slotSites struct {
+		first    TestSite
+		hasFirst bool
+		lt       TestSite
+		hasLT    bool
+		gt       TestSite
+		hasGT    bool
+	}
+	byID := make(map[int]*slotSites)
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 5)
+		if len(parts) != 5 {
+			continue
+		}
+		id, err := strconv.Atoi(parts[0])
+		if err != nil || id <= 0 {
+			continue
+		}
+		kind, err := strconv.Atoi(parts[1])
+		if err != nil || kind < 0 || kind > 2 {
+			continue
+		}
+		lineNum, err := strconv.Atoi(parts[4])
+		if err != nil || lineNum < 0 {
+			continue
+		}
+		site := TestSite{
+			Test: parts[2],
+			File: parts[3],
+			Line: lineNum,
+		}
+		if site.Test == "" && (site.File == "" || site.Line == 0) {
+			continue
+		}
+		entry := byID[id]
+		if entry == nil {
+			entry = &slotSites{}
+			byID[id] = entry
+		}
+		switch kind {
+		case 0:
+			entry.first = site
+			entry.hasFirst = true
+		case 1:
+			entry.lt = site
+			entry.hasLT = true
+		default:
+			entry.gt = site
+			entry.hasGT = true
+		}
+	}
+	if len(byID) == 0 {
+		return nil
+	}
+	out := make(map[int][]TestSite, len(byID))
+	for id, entry := range byID {
+		var sites []TestSite
+		addUnique := func(s TestSite) {
+			if slices.Contains(sites, s) {
+				return
+			}
+			sites = append(sites, s)
+		}
+		if entry.hasLT {
+			addUnique(entry.lt)
+		}
+		if entry.hasGT {
+			addUnique(entry.gt)
+		}
+		if len(sites) == 0 && entry.hasFirst {
+			addUnique(entry.first)
+		}
+		out[id] = sites
+	}
+	return out
 }

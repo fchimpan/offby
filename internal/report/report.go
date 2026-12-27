@@ -356,7 +356,7 @@ func (r *Reporter) Coverage(s *linter.CoverageSummary) {
 			p := result.Point
 			report.Results = append(report.Results, coverageJSONResult{
 				File: r.rpc.Get(p.File), Package: p.Package, Line: p.Line, Column: p.Column,
-				Original: p.Original.String(), Source: strings.TrimSpace(p.SourceLine), Boundary: result.Boundary,
+				Original: p.Original.String(), Source: strings.TrimSpace(p.SourceLine), Boundary: RelativizeBoundary(result.Boundary, r.rpc),
 			})
 		}
 		NewJSONEncoder(r.stdout).Encode(report)

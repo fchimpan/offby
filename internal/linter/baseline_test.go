@@ -2,6 +2,7 @@ package linter
 
 import (
 	"go/token"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -221,5 +222,71 @@ func TestReadCallBound(t *testing.T) {
 	maxSlot[BaselineCallExpOffset+BaselineCallExpCount-1] = 1
 	if got := readCallBound(maxSlot); got != uint64(1)<<50 {
 		t.Errorf("exp 49 set: got %d, want %d", got, uint64(1)<<50)
+	}
+}
+
+func TestParseBaselineSites(t *testing.T) {
+	if got := ParseBaselineSites(nil); got != nil {
+		t.Fatalf("nil data: got %v, want nil", got)
+	}
+	// Exercise every validation boundary: <5 parts, bad id/0/-1, bad kind/-1/3, bad line/-1, empty identity.
+	invalidOnly := strings.Join([]string{
+		"",
+		"short\tline",
+		"abc\t1\tTestA\ta_test.go\t10",
+		"0\t1\tTestA\ta_test.go\t10",
+		"-1\t1\tTestA\ta_test.go\t10",
+		"1\tx\tTestA\ta_test.go\t10",
+		"1\t-1\tTestA\ta_test.go\t10",
+		"1\t3\tTestA\ta_test.go\t10",
+		"1\t1\tTestA\ta_test.go\tx",
+		"1\t1\tTestA\ta_test.go\t-1",
+		"1\t1\t\t\t0",
+		"1\t1\t\ta_test.go\t0",
+		"1\t1\t\t\t10",
+	}, "\n")
+	if got := ParseBaselineSites([]byte(invalidOnly)); got != nil {
+		t.Fatalf("expected nil when all records invalid, got %v", got)
+	}
+
+	raw := strings.Join([]string{
+		// ID 1: first (kind 0), initial LT (kind 1), refined LT (kind 1), and same-site GT (kind 2) -> deduped to 1 site!
+		"1\t0\tTestOldFirst\t/repo/a_test.go\t5",
+		"1\t1\tTestInitialLT\t/repo/a_test.go\t10",
+		"1\t1\tTestRefinedLT\t/repo/a_test.go\t14",
+		"1\t2\tTestRefinedLT\t/repo/a_test.go\t14",
+		// ID 2: distinct LT and GT sites -> preserved in [LT, GT] order, ignoring kind 0!
+		"2\t0\tTestFirstIgnored\t/repo/b_test.go\t1",
+		"2\t1\tTestMinor\t/repo/b_test.go\t12",
+		"2\t2\tTestSenior\t/repo/b_test.go\t28",
+		// ID 3: NaN-only (kind 0 only) -> falls back to first site!
+		"3\t0\tTestNaN\t/repo/nan_test.go\t9",
+		// ID 4: test name with line == 0 (exact >= 0 boundary) + file-only without test name
+		"4\t1\tTestLineZero\t\t0",
+		"4\t2\t\t/repo/fileonly_test.go\t33",
+	}, "\r\n") + "\r\n"
+
+	got := ParseBaselineSites([]byte(raw))
+	want1 := []TestSite{{Test: "TestRefinedLT", File: "/repo/a_test.go", Line: 14}}
+	if !reflect.DeepEqual(got[1], want1) {
+		t.Errorf("ID 1: got %+v, want %+v", got[1], want1)
+	}
+	want2 := []TestSite{
+		{Test: "TestMinor", File: "/repo/b_test.go", Line: 12},
+		{Test: "TestSenior", File: "/repo/b_test.go", Line: 28},
+	}
+	if !reflect.DeepEqual(got[2], want2) {
+		t.Errorf("ID 2: got %+v, want %+v", got[2], want2)
+	}
+	want3 := []TestSite{{Test: "TestNaN", File: "/repo/nan_test.go", Line: 9}}
+	if !reflect.DeepEqual(got[3], want3) {
+		t.Errorf("ID 3: got %+v, want %+v", got[3], want3)
+	}
+	want4 := []TestSite{
+		{Test: "TestLineZero", File: "", Line: 0},
+		{Test: "", File: "/repo/fileonly_test.go", Line: 33},
+	}
+	if !reflect.DeepEqual(got[4], want4) {
+		t.Errorf("ID 4: got %+v, want %+v", got[4], want4)
 	}
 }

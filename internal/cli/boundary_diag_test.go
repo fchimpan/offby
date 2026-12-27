@@ -158,8 +158,9 @@ func TestAllScenarios(t *testing.T) {
 	lintText := textOut.String()
 	for _, wantSub := range []string{
 		"[boundary-miss]",
-		"boundary age == 18 was never tested (saw age = 10, 25)",
-		"boundary r == 2 was never tested (saw r = 1, 5)",
+		"boundary age == 18 was never tested (saw age = 10, 25) in TestAllScenarios (lib_test.go:",
+		"boundary r == 2 was never tested (saw r = 1, 5) in TestAllScenarios (lib_test.go:",
+		"boundary x == 0.0 was never tested in TestAllScenarios (lib_test.go:",
 		"[weak-assertion]",
 		"boundary n == 5 was hit in TestAllScenarios (lib_test.go:",
 		"flipped in TestAllScenarios (lib_test.go:",
@@ -183,15 +184,21 @@ func TestAllScenarios(t *testing.T) {
 		byLineReason[r.Source] = r
 	}
 
-	// Verify 0s zero-subprocess shortcut on boundary_miss mutants!
+	// Verify 0s zero-subprocess shortcut and test call-site attribution on boundary_miss!
 	adultRes := byLineReason["return age >= 18"]
 	if adultRes.Status != "gap" || adultRes.Rule != "boundary-miss" || adultRes.Duration != "0s" {
 		t.Errorf("IsAdult expected survived/boundary_miss in 0s, got %+v", adultRes)
+	}
+	if adultRes.Boundary == nil || len(adultRes.Boundary.Tests) != 1 || adultRes.Boundary.Tests[0].Test != "TestAllScenarios" || adultRes.Boundary.Tests[0].File != "lib_test.go" || adultRes.Boundary.Tests[0].Line <= 0 {
+		t.Errorf("IsAdult expected relativized Boundary.Tests attribution, got %+v", adultRes.Boundary)
 	}
 
 	nanRes := byLineReason["return x > 0.0"]
 	if nanRes.Status != "gap" || nanRes.Rule != "boundary-miss" || nanRes.Duration != "0s" {
 		t.Errorf("CheckFloat(NaN) expected survived/boundary_miss in 0s, got %+v", nanRes)
+	}
+	if nanRes.Boundary == nil || len(nanRes.Boundary.Tests) != 1 || nanRes.Boundary.Tests[0].Test != "TestAllScenarios" || nanRes.Boundary.Tests[0].File != "lib_test.go" {
+		t.Errorf("CheckFloat(NaN) expected first-call Boundary.Tests attribution, got %+v", nanRes.Boundary)
 	}
 
 	weakOrd := byLineReason["return n >= 5"]

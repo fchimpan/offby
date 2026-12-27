@@ -71,6 +71,7 @@ type Boundary struct {
 	RHS     string       `json:"rhs,omitempty"`
 	Less    *OperandPair `json:"less,omitempty"`
 	Greater *OperandPair `json:"greater,omitempty"`
+	Tests   []TestSite   `json:"tests,omitempty"`
 }
 
 // BoundaryFor returns boundary coverage when baseline telemetry supports it.
@@ -104,6 +105,7 @@ func BoundaryFor(pkg *InstrumentedPackage, pt CheckPoint) *Boundary {
 	if hit.SawGT && hit.GTA != "" && hit.GTB != "" {
 		b.Greater = &OperandPair{LHS: hit.GTA, RHS: hit.GTB}
 	}
+	b.Tests = slices.Clone(hit.Sites)
 	b.Status = string(ReasonBoundaryMiss)
 	b.Hint = formatBoundaryMissHint(pt, hit)
 	return b
@@ -341,9 +343,11 @@ launch:
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			var hitPath, testsPath string
+			var hitPath, testsPath, sitesPath string
 			if p.TempDir != "" {
 				hitPath = filepath.Join(p.TempDir, "baseline.hits")
+				sitesPath = filepath.Join(p.TempDir, "baseline.sites")
+				_ = os.Remove(sitesPath)
 				if cfg.Run == "" && !cfg.SkipRouteCollection {
 					testsPath = filepath.Join(p.TempDir, "baseline.tests")
 					_ = os.Remove(testsPath)
@@ -362,6 +366,7 @@ launch:
 				"OFFBY_HIT_FILE="+hitPath,
 				"OFFBY_HIT_PKG="+p.ImportPath,
 				"OFFBY_TESTS_FILE="+testsPath,
+				"OFFBY_SITES_FILE="+sitesPath,
 				"OFFBY_LOOP_BOUND=0",
 				"OFFBY_PKG_LOOP_BOUND=0",
 				"OFFBY_LOOP_FILE=",
@@ -382,6 +387,17 @@ launch:
 					p.Reached, p.Baseline = ParseBaselineHits(hitData)
 				}
 				_ = os.Remove(hitPath)
+			}
+			if sitesPath != "" {
+				if sitesData, rerr := os.ReadFile(sitesPath); rerr == nil && p.Baseline != nil {
+					for id, sites := range ParseBaselineSites(sitesData) {
+						if h, ok := p.Baseline[id]; ok {
+							h.Sites = sites
+							p.Baseline[id] = h
+						}
+					}
+				}
+				_ = os.Remove(sitesPath)
 			}
 			if testsPath != "" {
 				if routeData, rerr := os.ReadFile(testsPath); rerr == nil {
@@ -506,6 +522,7 @@ func execCheckProcess(ctx context.Context, pkg *InstrumentedPackage, r Result, c
 		"OFFBY_HIT_FILE=",
 		"OFFBY_HIT_PKG=",
 		"OFFBY_TESTS_FILE=",
+		"OFFBY_SITES_FILE=",
 		fmt.Sprintf("OFFBY_LOOP_BOUND=%d", loopBound),
 		fmt.Sprintf("OFFBY_PKG_LOOP_BOUND=%d", pkgLoopBound),
 		"OFFBY_LOOP_FILE="+loopPath,
