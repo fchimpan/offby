@@ -32,6 +32,9 @@ func resolve(p string) string {
 }
 
 func main() {
+	if tf := os.Getenv("OFFBY_TESTS_FILE"); tf != "" && os.Getenv("OFFBY_STUB_WRITE_TESTS") != "" {
+		_ = os.WriteFile(tf, []byte(os.Getenv("OFFBY_STUB_WRITE_TESTS")), 0600)
+	}
 	switch os.Getenv("OFFBY_STUB") {
 	case "pass":
 		os.Exit(0)

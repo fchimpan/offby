@@ -176,12 +176,23 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
+	var cl ChangedLines
+	if cfg.Diff != "" { //offby:skip
+		cl, err = ParseGitDiffContext(ctx, cfg.Diff)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrDiff, err)
+		}
+	}
+
 	rules := []linter.Rule{&linter.ComparisonRule{}}
 	if !cfg.Cover {
 		rules = append(rules, &linter.EqualityRule{SkipErrPropagation: cfg.SkipErrPropagation})
 	}
 	eng := linter.NewEngine(targets.PackagePatterns, rules...)
 	eng.SetBuildTags(cfg.Tags)
+	if cl != nil { //offby:skip
+		eng.SetFileFilter(cl.FileMatcher())
+	}
 
 	points, err := eng.DiscoverAllContext(ctx)
 	if err != nil {
@@ -199,11 +210,7 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 		}
 	}()
 
-	if cfg.Diff != "" { //offby:skip
-		cl, err := ParseGitDiffContext(ctx, cfg.Diff)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrDiff, err)
-		}
+	if cl != nil {
 		before := len(points)
 		points = FilterChangedPoints(points, cl)
 		fmt.Fprintf(rep.Info(), "offby: diff mode: filtered to %d of %d checks (changed vs %s)\n", len(points), before, cfg.Diff)
@@ -248,11 +255,12 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 	}
 
 	runCfg := linter.RunnerConfig{
-		Workers:     cfg.Workers,
-		Timeout:     cfg.Timeout,
-		AutoTimeout: cfg.AutoTimeout,
-		Run:         cfg.Run,
-		Short:       cfg.Short,
+		Workers:             cfg.Workers,
+		Timeout:             cfg.Timeout,
+		AutoTimeout:         cfg.AutoTimeout,
+		Run:                 cfg.Run,
+		Short:               cfg.Short,
+		SkipRouteCollection: cfg.Cover,
 	}
 
 	fmt.Fprintf(rep.Info(), "offby: verifying baseline (tests must pass unmodified)...\n")

@@ -46,11 +46,12 @@ type Summary struct {
 
 // RunnerConfig controls test binary execution behavior.
 type RunnerConfig struct {
-	Workers     int
-	Timeout     time.Duration
-	AutoTimeout bool   // scale per-package timeout from VerifyBaseline duration, capped by Timeout
-	Run         string // -run regex passed to go test
-	Short       bool   // pass -test.short to test binaries
+	Workers             int
+	Timeout             time.Duration
+	AutoTimeout         bool   // scale per-package timeout from VerifyBaseline duration, capped by Timeout
+	Run                 string // -run regex passed to go test
+	Short               bool   // pass -test.short to test binaries
+	SkipRouteCollection bool   // skip collecting per-check baseline test routes (e.g., -cover mode)
 }
 
 // ProgressFunc is called after each check completes. It may be nil.
@@ -148,8 +149,9 @@ func CollectCoverage(pkgs map[string]*InstrumentedPackage) (*CoverageSummary, er
 // RunInstrumented verifies all checks using pre-built test binaries.
 func RunInstrumented(ctx context.Context, pkgs map[string]*InstrumentedPackage, cfg RunnerConfig, progress ProgressFunc) *Summary {
 	type job struct {
-		pkg    *InstrumentedPackage
-		offset int
+		pkg      *InstrumentedPackage
+		offset   int
+		runnable int
 	}
 	var keys []string
 	for key := range pkgs {
@@ -160,15 +162,20 @@ func RunInstrumented(ctx context.Context, pkgs map[string]*InstrumentedPackage, 
 	total := 0
 	for _, key := range keys {
 		p := pkgs[key]
-		jobs = append(jobs, job{p, total})
+		jobs = append(jobs, job{pkg: p, offset: total})
 		total += len(p.Checks)
 	}
 	start := time.Now()
 	results := make([]Result, total)
 	reported := make([]bool, total)
-	for _, j := range jobs {
+	for ji := range jobs {
+		j := &jobs[ji]
 		for i, pt := range j.pkg.Checks {
-			results[j.offset+i] = Result{Point: pt, Canceled: true, Boundary: BoundaryFor(j.pkg, pt)}
+			r := Result{Point: pt, Canceled: true, Boundary: BoundaryFor(j.pkg, pt)}
+			results[j.offset+i] = r
+			if !isZeroExecCheck(j.pkg, r) {
+				j.runnable++
+			}
 		}
 	}
 	sem := make(chan struct{}, max(1, cfg.Workers))
@@ -183,9 +190,36 @@ func RunInstrumented(ctx context.Context, pkgs map[string]*InstrumentedPackage, 
 			progress(r, done, total)
 		}
 	}
+
+	var execJobs []job
+	for _, j := range jobs {
+		if j.runnable == 0 && ctx.Err() == nil { //offby:skip
+			for i := range j.pkg.Checks {
+				if ctx.Err() != nil {
+					break
+				}
+				idx := j.offset + i
+				r := runSingleCheck(ctx, j.pkg, results[idx], cfg)
+				results[idx] = r
+				report(idx, r)
+			}
+			continue
+		}
+		execJobs = append(execJobs, j)
+	}
+
+	// Schedule heaviest packages first (Longest Processing Time) to minimize
+	// worker tail stragglers while keeping per-package fixture serialization
+	// and deterministic results[] slice order.
+	slices.SortFunc(execJobs, func(a, b job) int {
+		estA := time.Duration(a.runnable) * max(a.pkg.BaselineDuration, time.Millisecond)
+		estB := time.Duration(b.runnable) * max(b.pkg.BaselineDuration, time.Millisecond)
+		return cmp.Or(cmp.Compare(estB, estA), cmp.Compare(a.pkg.ImportPath, b.pkg.ImportPath))
+	})
+
 	var wg sync.WaitGroup
 launch:
-	for _, j := range jobs {
+	for _, j := range execJobs {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
@@ -233,6 +267,20 @@ launch:
 		}
 	}
 	return summary
+}
+
+//offby:skip
+func isZeroExecCheck(pkg *InstrumentedPackage, r Result) bool {
+	if pkg.NoTests {
+		return true
+	}
+	if pkg.Reached != nil && !pkg.Reached[r.Point.CheckID] {
+		return true
+	}
+	if r.Boundary != nil && r.Boundary.Status == string(ReasonBoundaryMiss) {
+		return true
+	}
+	return false
 }
 
 const (
@@ -293,9 +341,13 @@ launch:
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			var hitPath string
+			var hitPath, testsPath string
 			if p.TempDir != "" {
 				hitPath = filepath.Join(p.TempDir, "baseline.hits")
+				if cfg.Run == "" && !cfg.SkipRouteCollection {
+					testsPath = filepath.Join(p.TempDir, "baseline.tests")
+					_ = os.Remove(testsPath)
+				}
 			}
 
 			baseStart := time.Now()
@@ -309,6 +361,7 @@ launch:
 				"OFFBY_PKG="+p.ImportPath,
 				"OFFBY_HIT_FILE="+hitPath,
 				"OFFBY_HIT_PKG="+p.ImportPath,
+				"OFFBY_TESTS_FILE="+testsPath,
 				"OFFBY_LOOP_BOUND=0",
 				"OFFBY_PKG_LOOP_BOUND=0",
 				"OFFBY_LOOP_FILE=",
@@ -330,6 +383,12 @@ launch:
 				}
 				_ = os.Remove(hitPath)
 			}
+			if testsPath != "" {
+				if routeData, rerr := os.ReadFile(testsPath); rerr == nil {
+					p.CheckRoutes = ParseBaselineTestRoutes(routeData)
+				}
+				_ = os.Remove(testsPath)
+			}
 		}(pkg)
 	}
 	wg.Wait()
@@ -346,6 +405,21 @@ func trimBaselineOutput(out []byte) string {
 		s = "...(truncated)...\n" + s[len(s)-maxLen:]
 	}
 	return s
+}
+
+func (p *InstrumentedPackage) routedRunFor(checkID int, userRun string) string {
+	if userRun != "" || p.CheckRoutes == nil || p.TempDir == "" {
+		return ""
+	}
+	route, ok := p.CheckRoutes[checkID]
+	if !ok {
+		return ""
+	}
+	regex := RouteRegex(route, p.ValidTests)
+	if regex == "" || p.isRouteBroken(regex) {
+		return ""
+	}
+	return regex
 }
 
 func runSingleCheck(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg RunnerConfig) Result {
@@ -374,13 +448,43 @@ func runSingleCheck(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg
 		return r
 	}
 
+	routedRun := pkg.routedRunFor(pt.CheckID, cfg.Run)
+	if routedRun == "" {
+		res, _ := execCheckProcess(ctx, pkg, r, cfg, cfg.Run)
+		return res
+	}
+
+	totalStart := time.Now()
+	routedRes, flipped := execCheckProcess(ctx, pkg, r, cfg, routedRun)
+	if routedRes.Canceled || routedRes.Err != nil || routedRes.TimedOut {
+		return routedRes
+	}
+	if routedRes.Passed {
+		if flipped {
+			return routedRes
+		}
+		// The narrowed test subset failed before the active check ever flipped
+		// (e.g., an order-dependent test relying on earlier package test state).
+		// Disable this narrowed route and re-verify against the full test suite.
+		pkg.markRouteBroken(routedRun)
+	}
+	// Either the narrowed subset passed (confirm against the full suite to avoid
+	// any false-positive [weak-assertion] from cross-test assertions) or the
+	// narrowed subset failed without flipping.
+	fullRes, _ := execCheckProcess(ctx, pkg, r, cfg, cfg.Run)
+	fullRes.Duration = time.Since(totalStart)
+	return fullRes
+}
+
+func execCheckProcess(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg RunnerConfig, runFilter string) (Result, bool) {
+	pt := r.Point
 	start := time.Now()
 
 	timeout := effectiveTimeout(pkg, cfg)
 	testCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run, cfg.Short)...)
+	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, runFilter, cfg.Short)...)
 	cmd.Dir = pkg.Dir
 	var loopPath, flipPath string
 	var loopBound, pkgLoopBound uint64
@@ -401,6 +505,7 @@ func runSingleCheck(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg
 		"OFFBY_PKG="+pkg.ImportPath,
 		"OFFBY_HIT_FILE=",
 		"OFFBY_HIT_PKG=",
+		"OFFBY_TESTS_FILE=",
 		fmt.Sprintf("OFFBY_LOOP_BOUND=%d", loopBound),
 		fmt.Sprintf("OFFBY_PKG_LOOP_BOUND=%d", pkgLoopBound),
 		"OFFBY_LOOP_FILE="+loopPath,
@@ -415,8 +520,12 @@ func runSingleCheck(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg
 		}
 		_ = os.Remove(loopPath)
 	}
+	flipped := false
 	var flips []Flip
 	if flipPath != "" {
+		if _, serr := os.Stat(flipPath); serr == nil {
+			flipped = true
+		}
 		if err == nil && ctx.Err() == nil && !loopDetected {
 			if flipData, ferr := os.ReadFile(flipPath); ferr == nil {
 				flips = ParseFlipRecords(flipData)
@@ -458,7 +567,7 @@ func runSingleCheck(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg
 	default:
 		r.Err = err
 	}
-	return r
+	return r, flipped
 }
 
 const maxPackageCallBound uint64 = 1 << 50

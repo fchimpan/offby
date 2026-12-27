@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/fchimpan/offby/internal/linter"
 	"github.com/fchimpan/offby/internal/process"
@@ -18,6 +19,40 @@ var hunkRe = regexp.MustCompile(`@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
 
 // ChangedLines maps absolute file paths to sets of changed line numbers.
 type ChangedLines map[string]map[int]bool
+
+// FileMatcher returns a concurrency-safe predicate reporting whether filePath
+// belongs to cl (matching both logical paths and symlink-resolved paths).
+func (cl ChangedLines) FileMatcher() func(string) bool {
+	var mu sync.Mutex
+	var realCL map[string]bool
+	resolved := make(map[string]string)
+	return func(filePath string) bool {
+		if len(cl) == 0 {
+			return false
+		}
+		if _, ok := cl[filePath]; ok {
+			return true
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if realCL == nil {
+			realCL = make(map[string]bool, len(cl))
+			for k := range cl {
+				if rk, err := filepath.EvalSymlinks(k); err == nil {
+					realCL[rk] = true
+				}
+			}
+		}
+		rp, cached := resolved[filePath]
+		if !cached {
+			if eval, err := filepath.EvalSymlinks(filePath); err == nil {
+				rp = eval
+			}
+			resolved[filePath] = rp
+		}
+		return rp != "" && realCL[rp]
+	}
+}
 
 // FilterChangedPoints returns only the CheckPoints whose (File, Line)
 // falls within the changed lines.

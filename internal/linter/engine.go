@@ -28,14 +28,24 @@ type Overlay struct {
 }
 
 type goPackage struct {
-	Dir        string   `json:"Dir"`
-	ImportPath string   `json:"ImportPath"`
-	GoFiles    []string `json:"GoFiles"`
-	CgoFiles   []string
-	ImportMap  map[string]string
-	Imports    []string
-	Export     string
-	Module     *goModule `json:"Module"`
+	Dir          string   `json:"Dir"`
+	ImportPath   string   `json:"ImportPath"`
+	GoFiles      []string `json:"GoFiles"`
+	CgoFiles     []string `json:"CgoFiles"`
+	TestGoFiles  []string `json:"TestGoFiles"`
+	XTestGoFiles []string `json:"XTestGoFiles"`
+	ImportMap    map[string]string
+	Imports      []string
+	Export       string
+	Module       *goModule `json:"Module"`
+}
+
+type pkgMeta struct {
+	dir          string
+	hasTests     bool
+	hasCgo       bool
+	testGoFiles  []string
+	xtestGoFiles []string
 }
 
 type goModule struct {
@@ -59,16 +69,25 @@ func checkGoVersion(mod *goModule) error {
 // Engine scans packages, discovers check points, and instruments packages for verification.
 type Engine struct {
 	rules       []Rule
-	patterns    []string          // package patterns (e.g. "./...", "./pkg/calc")
-	buildTags   string            // optional comma-separated build tags for go list / go test
-	sourceCache map[string][]byte // file path → source bytes
-	importPaths map[string]string // file path → import path
+	patterns    []string             // package patterns (e.g. "./...", "./pkg/calc")
+	buildTags   string               // optional comma-separated build tags for go list / go test
+	fileFilter  func(string) bool    // optional pre-typecheck filter restricting packages to those containing matching files
+	sourceCache map[string][]byte    // file path → source bytes
+	importPaths map[string]string    // file path → import path
+	pkgMeta     map[string]pkgMeta   // import path → package test/cgo metadata from go list
 	packages    []goPackage
 }
 
 // SetBuildTags configures build tags forwarded to `go list` and `go test -c`.
 func (e *Engine) SetBuildTags(tags string) {
 	e.buildTags = tags
+}
+
+// SetFileFilter restricts parsing, export loading, and type-checking to packages
+// that contain at least one non-test .go file for which keep returns true.
+// Package pattern resolution and Go version validation still run across all patterns.
+func (e *Engine) SetFileFilter(keep func(filePath string) bool) {
+	e.fileFilter = keep
 }
 
 // NewEngine creates an Engine for the given package patterns and check rules.
@@ -78,6 +97,7 @@ func NewEngine(patterns []string, rules ...Rule) *Engine {
 		patterns:    patterns,
 		sourceCache: make(map[string][]byte),
 		importPaths: make(map[string]string),
+		pkgMeta:     make(map[string]pkgMeta),
 	}
 }
 
@@ -95,10 +115,54 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 	if _, err := e.resolveFilesContext(ctx); err != nil {
 		return nil, err
 	}
+
+	activePkgs := e.packages
+	if e.fileFilter != nil {
+		filtered := make([]goPackage, 0, len(e.packages))
+		for _, pkg := range e.packages {
+			matched := false
+			for _, name := range pkg.GoFiles {
+				if e.fileFilter(filepath.Join(pkg.Dir, name)) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				for _, name := range pkg.CgoFiles {
+					if e.fileFilter(filepath.Join(pkg.Dir, name)) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				filtered = append(filtered, pkg)
+			}
+		}
+		activePkgs = filtered
+	}
+	if len(activePkgs) == 0 {
+		return nil, ctx.Err()
+	}
+
+	type archResult struct {
+		arch string
+		err  error
+	}
+	archCh := make(chan archResult, 1)
+	go func() {
+		out, err := process.Command(ctx, "go", "env", "GOARCH").Output()
+		if err != nil {
+			archCh <- archResult{err: fmt.Errorf("go env GOARCH: %w", err)}
+			return
+		}
+		archCh <- archResult{arch: strings.TrimSpace(string(out))}
+	}()
+
 	fset := token.NewFileSet()
-	parsed := make(map[string][]*ast.File)
+	parsed := make(map[string][]*ast.File, len(activePkgs))
 	paths := make(map[*ast.File]string)
-	for _, pkg := range e.packages {
+	for _, pkg := range activePkgs {
 		for _, name := range append(append([]string{}, pkg.GoFiles...), pkg.CgoFiles...) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -117,20 +181,20 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 			e.sourceCache[path] = src
 		}
 	}
-	imp, err := e.typeImporter(ctx, fset)
+	imp, err := e.typeImporterFor(ctx, fset, activePkgs, len(activePkgs) < len(e.packages)) //offby:skip
 	if err != nil {
 		return nil, err
 	}
-	archOut, err := process.Command(ctx, "go", "env", "GOARCH").Output()
-	if err != nil {
-		return nil, fmt.Errorf("go env GOARCH: %w", err)
+	ar := <-archCh
+	if ar.err != nil {
+		return nil, ar.err
 	}
-	sizes := types.SizesFor("gc", strings.TrimSpace(string(archOut)))
+	sizes := types.SizesFor("gc", ar.arch)
 	if sizes == nil {
-		return nil, fmt.Errorf("unsupported target architecture %q", strings.TrimSpace(string(archOut)))
+		return nil, fmt.Errorf("unsupported target architecture %q", ar.arch)
 	}
 	var points []CheckPoint
-	for _, pkg := range e.packages {
+	for _, pkg := range activePkgs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -174,8 +238,19 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 }
 
 func (e *Engine) typeImporter(ctx context.Context, fset *token.FileSet) (types.Importer, error) {
+	return e.typeImporterFor(ctx, fset, e.packages, false)
+}
+
+func (e *Engine) typeImporterFor(ctx context.Context, fset *token.FileSet, activePkgs []goPackage, narrowed bool) (types.Importer, error) {
 	hasImports := false
-	for _, pkg := range e.packages {
+	canTargetActive := narrowed
+	targetArgs := make([]string, 0, len(activePkgs))
+	for _, pkg := range activePkgs {
+		if pkg.ImportPath == "" || strings.HasPrefix(pkg.ImportPath, "_/") { //offby:skip
+			canTargetActive = false
+		} else if canTargetActive {
+			targetArgs = append(targetArgs, pkg.ImportPath)
+		}
 		for _, path := range pkg.Imports {
 			if path != "C" && path != "unsafe" {
 				hasImports = true
@@ -188,7 +263,11 @@ func (e *Engine) typeImporter(ctx context.Context, fset *token.FileSet) (types.I
 		if e.buildTags != "" {
 			args = append(args, "-tags="+e.buildTags)
 		}
-		args = append(args, e.patterns...)
+		if canTargetActive {
+			args = append(args, targetArgs...)
+		} else {
+			args = append(args, e.patterns...)
+		}
 		out, err := process.Command(ctx, "go", args...).Output()
 		if err != nil {
 			return nil, goListError(err)
@@ -253,6 +332,7 @@ func (e *Engine) resolveFilesContext(ctx context.Context) ([]string, error) {
 		return nil, goListError(err)
 	}
 	e.packages = nil
+	e.pkgMeta = make(map[string]pkgMeta)
 	var files []string
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for dec.More() {
@@ -264,6 +344,13 @@ func (e *Engine) resolveFilesContext(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		e.packages = append(e.packages, pkg)
+		e.pkgMeta[pkg.ImportPath] = pkgMeta{
+			dir:          pkg.Dir,
+			hasTests:     len(pkg.TestGoFiles) > 0 || len(pkg.XTestGoFiles) > 0,
+			hasCgo:       len(pkg.CgoFiles) > 0,
+			testGoFiles:  pkg.TestGoFiles,
+			xtestGoFiles: pkg.XTestGoFiles,
+		}
 		for _, f := range append(append([]string{}, pkg.GoFiles...), pkg.CgoFiles...) {
 			path := filepath.Join(pkg.Dir, f)
 			files = append(files, path)
