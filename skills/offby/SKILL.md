@@ -33,7 +33,7 @@ offby path/to/file.go
 
 | Rule | Meaning | Action |
 |---|---|---|
-| `[boundary-miss]` | Ordered comparison ran, never hit `a == b` | Add a test case exercising the exact boundary value reported in `(saw ...)` |
+| `[boundary-miss]` | Ordered comparison ran, never hit `a == b` | Open the named `TestXxx (file_test.go:line)` and add a test case exercising the exact boundary value reported in `(saw ...)` |
 | `[weak-assertion]` | Comparison flipped (`true -> false` or `false -> true`) in the named `TestXxx (file_test.go:line)`, yet tests still passed | Strengthen the assertion in that test, **or** add `//offby:skip` if both outcomes are genuinely equivalent by design |
 | `[uncovered]` | No test executed the comparison | Add a test reaching that branch |
 | `[no-tests]` | Package has no `*_test.go` files | Create unit tests for the package |

@@ -31,7 +31,7 @@ Pipeline: **`cmd/offby` -> `internal/cli` -> `internal/linter` -> `internal/repo
 - **`internal/linter/`** — Core verification engine:
   - `rule.go`, `equality.go`, `clamp.go` — Ordered comparison (`<`, `<=`, `>`, `>=`) and equality (`==`, `!=`) check discovery, equivalent clamp/min-max pruning, and `if err != nil { return err }` skipping.
   - `engine.go`, `instrument.go` — Package resolution (`go list -json`), `//offby:skip` handling, single-compile AST `-overlay` instrumentation (`offby_runtime.go`), and parallel `go test -c -overlay` binary building.
-  - `baseline.go`, `flip.go`, `runner.go`, `diagnosis.go` — Baseline value telemetry, 0-subprocess `[uncovered]` and `[boundary-miss]` diagnosis, runtime boolean flip stack attribution, dynamic timeouts, and in-process infinite-loop detection.
+  - `baseline.go`, `routing.go`, `flip.go`, `runner.go`, `diagnosis.go` — Baseline value telemetry, 0-subprocess `[uncovered]` and `[boundary-miss]` diagnosis, sound per-test `-test.run` routing, runtime boolean flip stack attribution, dynamic timeouts, and in-process infinite-loop detection.
 - **`internal/report/`** — Formatters for `lint` (default `file:line:col: [rule]`), `json` / NDJSON, and `github` (workflow annotations + `$GITHUB_STEP_SUMMARY`).
 - **`internal/process/`** — Cross-platform process-group cancellation and bounded output tail buffers.
 - **`skills/offby/SKILL.md`** — Portable Agent Skill teaching AI coding assistants to verify boundary and assertion coverage with `offby`.

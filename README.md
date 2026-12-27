@@ -11,7 +11,7 @@ Suppose `IsAdult` returns `age >= 18`. Tests for ages `10` and `25` reach **100%
 
 ```console
 $ offby .
-adult.go:4:13: [boundary-miss] >= to > not caught: boundary age == 18 was never tested (saw age = 10, 25)
+adult.go:4:13: [boundary-miss] >= to > not caught: boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (adult_test.go:8)
 ```
 
 Add `IsAdult(18)` to your test and re-verify that exact line in milliseconds:
@@ -28,7 +28,7 @@ offby: 1 checks passed (0 gaps) in 9ms
 `go test -cover` only checks whether a line *executed*, not whether its boundary values or return values were *verified*. `offby` works like **`go vet` / `golangci-lint` for your test suite**:
 
 - **Linter-fast (single compile)** — Compiles one instrumented test binary per package. Unreached checks (`[uncovered]`) and ordered comparisons whose `a == b` boundary was never exercised (`[boundary-miss]`) are diagnosed **instantly from a single baseline pass without spawning extra test processes**.
-- **Runtime value hints, not guesswork** — Reports the exact boundary value missing (`boundary age == 18 was never tested (saw age = 10, 25)`) or the exact test and line where a condition flipped yet passed (`flipped in TestCheckAccess (auth_test.go:24, true -> false)`).
+- **Runtime value & test-site hints, not guesswork** — Reports the exact boundary value missing and which test to update (`boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (adult_test.go:8)`) or the exact test and line where a condition flipped yet passed (`flipped in TestCheckAccess (auth_test.go:24, true -> false)`).
 - **Pinpoint `file.go:line` targets** — Lint an entire repo (`./...`), only changed lines (`-diff origin/main`), a single file (`calc.go`), or one line (`calc.go:18`).
 - **High signal, zero config** — Targets only comparison boundaries (`>`, `>=`, `<`, `<=`) and equality checks (`==`, `!=`). Automatically skips generated code, constant checks, equivalent clamps/min-max (`if x < y { x = y }`), and idiomatic error propagation (`if err != nil { return err }`).
 - **Built for PRs & AI coding agents** — Native GitHub Actions annotations + `$GITHUB_STEP_SUMMARY` (`-format github`), JSON/NDJSON (`-format json`), and a ready-to-use Agent Skill ([`skills/offby/SKILL.md`](skills/offby/SKILL.md)).
@@ -56,8 +56,8 @@ Run `-cover` on any Go codebase today. It executes each package's test suite **o
 
 ```console
 $ offby -cover ./...
-adult.go:4:13: [boundary-miss] boundary age == 18 was never tested (saw age = 10, 25)
-handler.go:44:9: [boundary-miss] boundary retries == maxRetries (3) was never tested (saw retries = 0, 2)
+adult.go:4:13: [boundary-miss] boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (adult_test.go:8)
+handler.go:44:9: [boundary-miss] boundary retries == maxRetries (3) was never tested (saw retries = 0, 2) in TestRetry (handler_test.go:19)
 Boundary coverage: 75.0% (6/8)
 ```
 
@@ -146,7 +146,7 @@ offby -format json ./...
 
 | Rule Tag | What happened | How to fix |
 |---|---|---|
-| `[boundary-miss]` | Ordered comparison ran, but `a == b` was never exercised | Add a boundary test case with the exact value shown in the hint |
+| `[boundary-miss]` | Ordered comparison ran, but `a == b` was never exercised | Add a boundary test case with the exact value in the named `TestXxx (file_test.go:line)` |
 | `[weak-assertion]` | The comparison's boolean outcome flipped at runtime, yet all tests passed | Assert the affected return value / side effect in the named `TestXxx (file_test.go:line)`, or add `//offby:skip` if equivalent |
 | `[uncovered]` | No test executed this comparison | Add a test covering this code path |
 | `[no-tests]` | Package has no `*_test.go` files | Add unit tests for the package |
@@ -157,7 +157,7 @@ offby -format json ./...
 
 ```console
 $ offby ./...
-calc.go:5:12: [boundary-miss] >= to > not caught: boundary age == 18 was never tested (saw age = 10, 25)
+calc.go:5:12: [boundary-miss] >= to > not caught: boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (calc_test.go:11)
 calc.go:18:7: [weak-assertion] == to != not caught: flipped in TestCheckAccess (calc_test.go:24, true -> false), yet all tests still passed (missing assertion or equivalent condition)
 calc.go:24:9: [uncovered] < to <= not caught: no test executed this comparison
 offby: 4 checks (1 passed, 3 gaps, 25.0% verified) in 633ms
@@ -170,7 +170,7 @@ $ offby -v ./pkg/calc
 FAIL calc.go:5:12: [boundary-miss] >= to > (0.00s)
         return age >= 18
                    ^^
-        Hint: boundary age == 18 was never tested (saw age = 10, 25)
+        Hint: boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (calc_test.go:11)
 PASS calc.go:13:11: > to >= (0.63s)
         --- FAIL: TestMaxBoundary (0.00s)
             calc_test.go:19: expected limit error at 100
@@ -251,7 +251,7 @@ Positional arguments default to `./...` and accept Go package patterns (`./...`,
 
 ### JSON Output (`-format json` / `-json`)
 
-- `offby -format json` — Single summary object (`total`, `passed`, `timed_out`, `gaps`, `errors`, `canceled`, `verified_rate`, `duration`, `results`) where each result reports `status` (`passed`, `gap`, `timeout`, `error`, `canceled`), `rule` (`boundary-miss`, `weak-assertion`, `uncovered`, `no-tests`), `boundary` operand samples, and `flips` test call sites (`test`, `file`, `line`, `original`, `flipped`, `value`).
+- `offby -format json` — Single summary object (`total`, `passed`, `timed_out`, `gaps`, `errors`, `canceled`, `verified_rate`, `duration`, `results`) where each result reports `status` (`passed`, `gap`, `timeout`, `error`, `canceled`), `rule` (`boundary-miss`, `weak-assertion`, `uncovered`, `no-tests`), `boundary` operand samples & reaching `tests` call sites (`test`, `file`, `line`), and `flips` test call sites (`test`, `file`, `line`, `original`, `flipped`, `value`).
 - `offby -format json -v` — Streaming NDJSON (one result line per check, followed by final summary).
 - `offby -cover -format json` — Single boundary coverage object (`total`, `covered`, `boundary_coverage`, `results`).
 - `offby -dry-run -format json` — Array of discovered check locations (`file`, `package`, `line`, `column`, `original`, `replacement`, `desc`, `source`).
@@ -260,10 +260,10 @@ Positional arguments default to `./...` and accept Go package patterns (`./...`,
 
 ## How It Works
 
-1. **Discover & Filter** — Parses non-test `.go` files via `go/parser` & `go/types`, filters by pinpoint `file.go[:line[-end]]` targets, `-diff` changed lines, `//offby:skip`, and built-in equivalence rules.
+1. **Discover & Filter** — Parses non-test `.go` files via `go/parser` & `go/types` (pre-filtering to changed packages in `-diff` mode), filters by pinpoint `file.go[:line[-end]]` targets, `-diff` changed lines, `//offby:skip`, and built-in equivalence rules.
 2. **Single-Compile Overlay Instrumentation** — Embeds all selected checks for a package into one temporary `-overlay` runtime switched at runtime via `OFFBY_ID` (single-compile runtime condition switching, avoiding per-check recompilation) and builds **one** test binary per package. Source files on disk are untouched.
-3. **Baseline Telemetry Pass** — Runs each test binary once unmodified (`OFFBY_ID=0`), recording reachability, per-site execution bounds, whether ordered comparisons hit `a == b`, and closest `<` / `>` operand values. Fails fast if the unmodified test suite is broken.
-4. **Zero-Process & Runtime Verification** — Immediately flags `[uncovered]` and `[boundary-miss]` checks in `0s` without spawning subprocesses (mathematically exact across all Go ordered types, including `NaN` and `±0.0`). Remaining checks execute the pre-built binary with `OFFBY_ID=N`, capturing exact test call-stack flip traces for `[weak-assertion]` diagnostics and aborting runaway infinite loops in milliseconds.
+3. **Baseline Telemetry Pass** — Runs each test binary once unmodified (`OFFBY_ID=0`), recording reachability, per-site execution bounds, which top-level tests exercised each check (or hit `a == b` for ordered checks), and closest `<` / `>` operand values. Fails fast if the unmodified test suite is broken.
+4. **Zero-Process & Routed Runtime Verification** — Immediately flags `[uncovered]` and `[boundary-miss]` checks in `0s` without spawning subprocesses (mathematically exact across all Go ordered types, including `NaN` and `±0.0`). Remaining checks route `-test.run` directly to the reaching tests (confirming survivors and unflipped failures against the full suite to prevent false positives or order-dependency false kills), capturing exact test call-stack flip traces for `[weak-assertion]` diagnostics and aborting runaway infinite loops in milliseconds.
 
 ---
 
