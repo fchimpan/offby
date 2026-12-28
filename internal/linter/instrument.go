@@ -16,8 +16,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/fchimpan/offby/internal/cache"
 	"github.com/fchimpan/offby/internal/process"
 )
 
@@ -39,6 +41,59 @@ type InstrumentedPackage struct {
 
 	brokenMu     sync.Mutex
 	brokenRoutes map[string]bool
+
+	testLogMu          sync.Mutex
+	hasBaselineTestLog bool
+	hadDeadlineTimeout bool
+	testLogLines       []string
+	testLogSeq         atomic.Uint64
+}
+
+func (p *InstrumentedPackage) nextTestLogPath(prefix string) string {
+	if p.TempDir == "" {
+		return ""
+	}
+	seq := p.testLogSeq.Add(1)
+	return filepath.Join(p.TempDir, fmt.Sprintf("%s.%d.testlog", prefix, seq))
+}
+
+func (p *InstrumentedPackage) recordBaselineTestLog(raw []byte) {
+	lines, ok := cache.CanonicalizeProcessTestLog(raw, p.Dir, p.TempDir, true)
+	if !ok {
+		return
+	}
+	p.testLogMu.Lock()
+	defer p.testLogMu.Unlock()
+	p.hasBaselineTestLog = true
+	p.testLogLines = append(p.testLogLines, lines...)
+}
+
+func (p *InstrumentedPackage) recordCheckTestLog(raw []byte) {
+	lines, ok := cache.CanonicalizeProcessTestLog(raw, p.Dir, p.TempDir, false)
+	if !ok || len(lines) == 0 {
+		return
+	}
+	p.testLogMu.Lock()
+	defer p.testLogMu.Unlock()
+	p.testLogLines = append(p.testLogLines, lines...)
+}
+
+func (p *InstrumentedPackage) markDeadlineTimeout() {
+	p.testLogMu.Lock()
+	defer p.testLogMu.Unlock()
+	p.hadDeadlineTimeout = true
+}
+
+// MergedTestLog returns the canonical merged `# test log\n` payload collected across
+// baseline and check runs for this package. It returns false if no valid baseline
+// test log was captured or if any check hit an external wall-clock deadline timeout.
+func (p *InstrumentedPackage) MergedTestLog() ([]byte, bool) {
+	p.testLogMu.Lock()
+	defer p.testLogMu.Unlock()
+	if !p.hasBaselineTestLog || p.hadDeadlineTimeout {
+		return nil, false
+	}
+	return cache.FormatTestLog(p.testLogLines), true
 }
 
 func (p *InstrumentedPackage) isRouteBroken(regex string) bool {

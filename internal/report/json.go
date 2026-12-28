@@ -35,6 +35,7 @@ type JSONResult struct {
 	Desc        string           `json:"desc"`
 	Source      string           `json:"source,omitempty"`
 	Duration    string           `json:"duration"`
+	Cached      bool             `json:"cached,omitempty"`
 	TimedOut    bool             `json:"timed_out,omitempty"`
 	Canceled    bool             `json:"canceled,omitempty"`
 	Error       string           `json:"error,omitempty"`
@@ -50,6 +51,7 @@ type JSONSummary struct {
 	Gaps         int          `json:"gaps"`
 	Errors       int          `json:"errors"`
 	Canceled     int          `json:"canceled"`
+	Cached       int          `json:"cached,omitempty"`
 	VerifiedRate float64      `json:"verified_rate"`
 	Duration     string       `json:"duration"`
 	Results      []JSONResult `json:"results"`
@@ -96,6 +98,7 @@ func ToJSONResult(r linter.Result, rpc *RelPathCache) JSONResult {
 		Desc:        r.Point.Desc,
 		Source:      strings.TrimSpace(r.Point.SourceLine),
 		Duration:    r.Duration.Round(time.Millisecond).String(),
+		Cached:      r.Cached,
 		TimedOut:    r.TimedOut,
 		Canceled:    r.Canceled,
 	}
@@ -131,6 +134,7 @@ func WriteJSONSummary(w io.Writer, s *linter.Summary, rpc *RelPathCache, include
 		Gaps:         s.Gaps,
 		Errors:       s.Errors,
 		Canceled:     s.Canceled,
+		Cached:       s.Cached,
 		VerifiedRate: RoundedVerifiedRate(s),
 		Duration:     s.Duration.Round(time.Millisecond).String(),
 		Results:      results,

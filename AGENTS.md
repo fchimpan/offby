@@ -8,7 +8,7 @@ This file provides guidance to AI coding agents (Codex, Gemini / Antigravity, Cu
 
 Key principles:
 - **Test Linter UX** — `file:line:col: [rule]` diagnostics on `stdout`, progress/summary on `stderr`, pinpoint `file.go[:line[-end]]` targets, `-format github` / `action.yml` for zero-config PR annotations, and `-format sarif` for Code Scanning
-- **Linter-grade speed** — single test-binary build per package (runtime switching via `OFFBY_ID`), 0-subprocess instant diagnosis for `uncovered` and `boundary-miss`, runs in seconds
+- **Linter-grade speed** — single test-binary build per package (runtime switching via `OFFBY_ID`), 0-subprocess instant diagnosis for `uncovered` and `boundary-miss`, `go test`-compatible two-level result caching (`-count=1` to bypass, `go clean -testcache` to expire), runs in seconds
 - **High signal** — automatically skips generated files, unequal compile-time constants, equivalent clamps/min-max, and idiomatic `if err != nil { return err }`; every finding should represent an actionable test gap
 - **Non-destructive & zero dependencies** — instruments via Go's `-overlay` flag using only the Go standard library; source files are never modified
 
@@ -27,7 +27,8 @@ go build -o offby ./cmd/offby                     # Build binary
 Pipeline: **`cmd/offby` -> `internal/cli` -> `internal/linter` -> `internal/report`**
 
 - **`cmd/offby/`** — Thin binary entry point (`main.go`): signal handling (`SIGINT`/`SIGTERM`) and exit codes.
-- **`internal/cli/`** — CLI flag parsing (`run.go`, `config.go`), pinpoint `file.go[:line[-end]]` target selectors (`target.go`), git merge-base diff filter (`diff.go`), and end-to-end CLI integration tests.
+- **`internal/cli/`** — CLI flag parsing (`run.go`, `config.go`), pinpoint `file.go[:line[-end]]` target selectors (`target.go`), git merge-base diff filter (`diff.go`), `id1`/`id2` package verification cache integration (`cache.go`), and end-to-end CLI integration tests.
+- **`internal/cache/`** — `go test`-compatible sharded content-addressed disk cache, `$GOCACHE/testexpire.txt` (`go clean -testcache`) expiration, 5-day trimming, and `-test.testlogfile` runtime input (`getenv`/`open`/`stat`/`chdir`) hashing.
 - **`internal/linter/`** — Core verification engine:
   - `rule.go`, `equality.go`, `clamp.go` — Ordered comparison (`<`, `<=`, `>`, `>=`) and equality (`==`, `!=`) check discovery, equivalent clamp/min-max pruning, and `if err != nil { return err }` skipping.
   - `engine.go`, `instrument.go` — Package resolution (`go list -json`), `//offby:skip` handling, single-compile AST `-overlay` instrumentation (`offby_runtime.go`), and parallel `go test -c -overlay` binary building.

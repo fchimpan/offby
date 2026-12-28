@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -32,6 +33,13 @@ func resolve(p string) string {
 }
 
 func main() {
+	for _, arg := range os.Args[1:] {
+		if path, ok := strings.CutPrefix(arg, "-test.testlogfile="); ok && path != "" {
+			if content := os.Getenv("OFFBY_STUB_TESTLOG"); content != "" {
+				_ = os.WriteFile(path, []byte(content), 0600)
+			}
+		}
+	}
 	if tf := os.Getenv("OFFBY_TESTS_FILE"); tf != "" && os.Getenv("OFFBY_STUB_WRITE_TESTS") != "" {
 		_ = os.WriteFile(tf, []byte(os.Getenv("OFFBY_STUB_WRITE_TESTS")), 0600)
 	}
@@ -395,6 +403,11 @@ func TestTestArgs(t *testing.T) {
 			cfg:  RunnerConfig{Timeout: 10 * time.Second, Short: true, Run: "TestQuick"},
 			want: []string{"-test.failfast", "-test.count=1", "-test.timeout=15s", "-test.short", "-test.run", "TestQuick"},
 		},
+		{
+			name: "with explicit count > 1",
+			cfg:  RunnerConfig{Timeout: 10 * time.Second, Count: 4},
+			want: []string{"-test.failfast", "-test.count=4", "-test.timeout=15s"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -403,6 +416,94 @@ func TestTestArgs(t *testing.T) {
 			}
 		})
 	}
+	if got := testArgsWithOptions(5*time.Second, 2, "TestX", true, "/tmp/tl.txt"); !slices.Equal(
+		got,
+		[]string{"-test.failfast", "-test.count=2", "-test.timeout=10s", "-test.short", "-test.run", "TestX", "-test.testlogfile=/tmp/tl.txt"},
+	) {
+		t.Errorf("unexpected testArgsWithOptions: %v", got)
+	}
+}
+
+func TestInstrumentedPackageMergedTestLog(t *testing.T) {
+	emptyPkg := &InstrumentedPackage{}
+	if got := emptyPkg.nextTestLogPath("baseline"); got != "" {
+		t.Errorf("nextTestLogPath without TempDir = %q, want empty", got)
+	}
+
+	p := &InstrumentedPackage{Dir: "/repo/pkg", TempDir: "/tmp/offby-inst-1"}
+	if _, ok := p.MergedTestLog(); ok {
+		t.Fatal("MergedTestLog must return false before baseline testlog is recorded")
+	}
+
+	p.recordBaselineTestLog([]byte("# test log\ngetenv OFFBY_ID\ngetenv USER_FLAG\nopen testdata/a.txt\n"))
+	p.recordCheckTestLog([]byte("# test log\nopen testdata/b.txt\nopen /tmp/offby-inst-1/flip.1\ntruncated_without_newline"))
+
+	merged, ok := p.MergedTestLog()
+	if !ok {
+		t.Fatal("expected MergedTestLog ok=true")
+	}
+	s := string(merged)
+	if !strings.Contains(s, "getenv USER_FLAG\n") ||
+		!strings.Contains(s, "open /repo/pkg/testdata/a.txt\n") ||
+		!strings.Contains(s, "open /repo/pkg/testdata/b.txt\n") {
+		t.Errorf("unexpected merged testlog:\n%s", s)
+	}
+	if strings.Contains(s, "OFFBY_ID") || strings.Contains(s, "flip.1") || strings.Contains(s, "truncated") {
+		t.Errorf("merged testlog retained filtered/incomplete entries:\n%s", s)
+	}
+
+	p.markDeadlineTimeout()
+	if _, ok := p.MergedTestLog(); ok {
+		t.Error("MergedTestLog must return false after external deadline timeout")
+	}
+
+	// End-to-end runner integration with CollectTestLog=true across VerifyBaseline and RunInstrumented.
+	t.Run("runner_collects_and_cleans_testlogfile", func(t *testing.T) {
+		pkgDir := t.TempDir()
+		td := t.TempDir()
+		t.Setenv("OFFBY_STUB", "pass")
+		t.Setenv("OFFBY_STUB_TESTLOG", "# test log\ngetenv RUNNER_LOG_VAR\n")
+		rp := &InstrumentedPackage{
+			ImportPath: "example.com/logpkg",
+			BinaryPath: stubBin,
+			Dir:        pkgDir,
+			TempDir:    td,
+			Checks:     []CheckPoint{{CheckID: 1, File: filepath.Join(pkgDir, "x.go"), Line: 1}},
+		}
+		rcfg := RunnerConfig{Workers: 1, Timeout: 5 * time.Second, CollectTestLog: true}
+		if err := VerifyBaseline(context.Background(), map[string]*InstrumentedPackage{rp.ImportPath: rp}, rcfg); err != nil {
+			t.Fatalf("VerifyBaseline with CollectTestLog: %v", err)
+		}
+		t.Setenv("OFFBY_STUB", "fail")
+		t.Setenv("OFFBY_STUB_TESTLOG", "# test log\nopen testdata/extra.txt\n")
+		sum := RunInstrumented(context.Background(), map[string]*InstrumentedPackage{rp.ImportPath: rp}, rcfg, nil)
+		if sum.Passed != 1 {
+			t.Fatalf("expected 1 passed check, got %+v", sum)
+		}
+		logBytes, ok := rp.MergedTestLog()
+		if !ok || !strings.Contains(string(logBytes), "getenv RUNNER_LOG_VAR\n") || !strings.Contains(string(logBytes), "open "+filepath.Join(pkgDir, "testdata/extra.txt")+"\n") {
+			t.Fatalf("expected baseline + check testlog entries, got ok=%v:\n%s", ok, string(logBytes))
+		}
+		entries, _ := os.ReadDir(td)
+		for _, ent := range entries {
+			if strings.HasSuffix(ent.Name(), ".testlog") {
+				t.Errorf("temporary testlog file leaked: %s", ent.Name())
+			}
+		}
+
+		// Failing baseline with CollectTestLog also cleans up temporary testlog file.
+		t.Setenv("OFFBY_STUB", "fail")
+		fp := &InstrumentedPackage{ImportPath: "example.com/faillog", BinaryPath: stubBin, Dir: td, TempDir: td}
+		if err := VerifyBaseline(context.Background(), map[string]*InstrumentedPackage{fp.ImportPath: fp}, rcfg); err == nil {
+			t.Fatal("expected baseline failure")
+		}
+		entries, _ = os.ReadDir(td)
+		for _, ent := range entries {
+			if strings.HasSuffix(ent.Name(), ".testlog") {
+				t.Errorf("failed baseline leaked testlog file: %s", ent.Name())
+			}
+		}
+	})
 }
 
 func TestTrimBaselineOutput(t *testing.T) {

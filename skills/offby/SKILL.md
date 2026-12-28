@@ -54,3 +54,4 @@ offby path/to/file.go:35-50
 
 - **Never write tautological tests just to silence an equivalent check.** If changing `>` to `>=` or `==` to `!=` produces identical observable behavior for every valid input (e.g. an idempotent fast-path cache check), annotate the line or block with `//offby:skip` and a brief comment explaining why.
 - Use `offby -cover ./...` for an instant `1x go test` boundary-coverage audit when exploring an unfamiliar codebase.
+- Verified packages are cached automatically using `go test`'s build/testlog input semantics; pass `-count=1` (`offby -count=1 ./...`) only when you need to force an uncached re-run.

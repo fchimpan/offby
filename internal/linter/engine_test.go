@@ -884,4 +884,39 @@ func TestCheck(t *testing.T) {
 			t.Fatal("expected test binary to be built under -tags=special")
 		}
 	}
+
+	if err := engTagged.ResolveTestBuildIDs(t.Context(), nil); err != nil {
+		t.Fatalf("ResolveTestBuildIDs(nil): %v", err)
+	}
+	imp := ptsTagged[0].ImportPath
+	if err := engTagged.ResolveTestBuildIDs(t.Context(), []string{imp}); err != nil {
+		t.Fatalf("ResolveTestBuildIDs(%s): %v", imp, err)
+	}
+	info, ok := engTagged.PackageCacheInfo(imp)
+	if !ok || !info.TestDepsComplete || info.TestMainBuildID == "" || len(info.TestDepBuildIDs) == 0 {
+		t.Fatalf("expected complete PackageCacheInfo after ResolveTestBuildIDs, got ok=%v info=%+v", ok, info)
+	}
+
+	// Broken *_test.go file leaves TestDepsComplete=false without failing ResolveTestBuildIDs (-e).
+	brokenDir := t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":     "module example.com/brokentest\n\ngo 1.21\n",
+		"ok.go":      "package brokentest\n\nfunc Ok(n int) bool { return n > 0 }\n",
+		"ok_test.go": "package brokentest\n\nfunc TestBroken( { }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(brokenDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chdir(t, brokenDir)
+	engBroken := NewEngine([]string{"./..."}, &ComparisonRule{})
+	if _, err := engBroken.DiscoverAll(); err != nil {
+		t.Fatalf("DiscoverAll with broken test file should succeed: %v", err)
+	}
+	if err := engBroken.ResolveTestBuildIDs(t.Context(), []string{"example.com/brokentest"}); err != nil {
+		t.Fatalf("ResolveTestBuildIDs with broken test file should not error: %v", err)
+	}
+	if binfo, ok := engBroken.PackageCacheInfo("example.com/brokentest"); !ok || binfo.TestDepsComplete {
+		t.Fatalf("expected TestDepsComplete=false on broken test file, got ok=%v info=%+v", ok, binfo)
+	}
 }

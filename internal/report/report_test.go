@@ -204,4 +204,34 @@ func TestFormatSourceSnippetAndVerboseCheck(t *testing.T) {
 	if buf.String() != want {
 		t.Errorf("WriteVerboseCheck:\ngot:\n%s\nwant:\n%s", buf.String(), want)
 	}
+
+	var cachedVerbose bytes.Buffer
+	WriteVerboseCheck(&cachedVerbose, linter.Result{
+		Point:  linter.CheckPoint{File: "/base/age.go", Line: 4, Column: 13, Original: token.GEQ, Desc: ">= to >"},
+		Passed: true,
+		Cached: true,
+		Output: "--- FAIL: TestAge (0.00s)\n",
+	}, NewRelPathCache("/base"))
+	wantCachedVerbose := "PASS age.go:4:13: >= to > (cached)\n        --- FAIL: TestAge (0.00s)\n"
+	if cachedVerbose.String() != wantCachedVerbose {
+		t.Errorf("WriteVerboseCheck cached:\ngot:\n%s\nwant:\n%s", cachedVerbose.String(), wantCachedVerbose)
+	}
+
+	var allCachedSummary bytes.Buffer
+	WriteLintSummaryLine(&allCachedSummary, &linter.Summary{Total: 4, Passed: 4, Cached: 4, Duration: 8 * time.Millisecond})
+	if allCachedSummary.String() != "offby: 4 checks passed (0 gaps) (cached)\n" {
+		t.Errorf("all-cached summary = %q", allCachedSummary.String())
+	}
+
+	var zeroChecksSummary bytes.Buffer
+	WriteLintSummaryLine(&zeroChecksSummary, &linter.Summary{Total: 0, Cached: 0})
+	if zeroChecksSummary.String() != "offby: 0 checks passed (0 gaps) in 0s\n" {
+		t.Errorf("zero-checks summary = %q", zeroChecksSummary.String())
+	}
+
+	var partialCachedSummary bytes.Buffer
+	WriteLintSummaryLine(&partialCachedSummary, &linter.Summary{Total: 4, Passed: 4, Cached: 3, Duration: 50 * time.Millisecond})
+	if partialCachedSummary.String() != "offby: 4 checks passed (0 gaps) in 50ms (3 cached)\n" {
+		t.Errorf("partial-cached summary = %q", partialCachedSummary.String())
+	}
 }

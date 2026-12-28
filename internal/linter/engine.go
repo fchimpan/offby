@@ -28,16 +28,64 @@ type Overlay struct {
 }
 
 type goPackage struct {
-	Dir          string   `json:"Dir"`
-	ImportPath   string   `json:"ImportPath"`
-	GoFiles      []string `json:"GoFiles"`
-	CgoFiles     []string `json:"CgoFiles"`
-	TestGoFiles  []string `json:"TestGoFiles"`
-	XTestGoFiles []string `json:"XTestGoFiles"`
-	ImportMap    map[string]string
-	Imports      []string
-	Export       string
-	Module       *goModule `json:"Module"`
+	Dir             string   `json:"Dir"`
+	ImportPath      string   `json:"ImportPath"`
+	Root            string   `json:"Root"`
+	ForTest         string   `json:"ForTest"`
+	BuildID         string   `json:"BuildID"`
+	GoFiles         []string `json:"GoFiles"`
+	CgoFiles        []string `json:"CgoFiles"`
+	CFiles          []string `json:"CFiles"`
+	CXXFiles        []string `json:"CXXFiles"`
+	MFiles          []string `json:"MFiles"`
+	HFiles          []string `json:"HFiles"`
+	FFiles          []string `json:"FFiles"`
+	SFiles          []string `json:"SFiles"`
+	SwigFiles       []string `json:"SwigFiles"`
+	SwigCXXFiles    []string `json:"SwigCXXFiles"`
+	SysoFiles       []string `json:"SysoFiles"`
+	EmbedFiles      []string `json:"EmbedFiles"`
+	TestGoFiles     []string `json:"TestGoFiles"`
+	XTestGoFiles    []string `json:"XTestGoFiles"`
+	TestEmbedFiles  []string `json:"TestEmbedFiles"`
+	XTestEmbedFiles []string `json:"XTestEmbedFiles"`
+	ImportMap       map[string]string
+	Imports         []string
+	TestImports     []string `json:"TestImports"`
+	XTestImports    []string `json:"XTestImports"`
+	Deps            []string `json:"Deps"`
+	Export          string
+	Module          *goModule       `json:"Module"`
+	Error           *goPackageError `json:"Error"`
+}
+
+type goPackageError struct {
+	Err string `json:"Err"`
+}
+
+// GoEnvInfo holds active Go toolchain and environment values queried via `go env`.
+type GoEnvInfo struct {
+	GOARCH       string
+	GOOS         string
+	GOVERSION    string
+	CGO_ENABLED  string
+	GOEXPERIMENT string
+	GOCACHE      string
+	GOFLAGS      string
+}
+
+// PackageCacheInfo holds build and file metadata needed to compute a pre-link
+// package cache ActionID without invoking `go test -c`.
+type PackageCacheInfo struct {
+	ImportPath       string
+	Dir              string
+	Root             string
+	GoVersion        string
+	HasTests         bool
+	LocalFiles       []string
+	TestMainBuildID  string
+	TestDepBuildIDs  map[string]string
+	TestDepsComplete bool
 }
 
 type pkgMeta struct {
@@ -69,13 +117,31 @@ func checkGoVersion(mod *goModule) error {
 // Engine scans packages, discovers check points, and instruments packages for verification.
 type Engine struct {
 	rules       []Rule
-	patterns    []string             // package patterns (e.g. "./...", "./pkg/calc")
-	buildTags   string               // optional comma-separated build tags for go list / go test
-	fileFilter  func(string) bool    // optional pre-typecheck filter restricting packages to those containing matching files
-	sourceCache map[string][]byte    // file path → source bytes
-	importPaths map[string]string    // file path → import path
-	pkgMeta     map[string]pkgMeta   // import path → package test/cgo metadata from go list
+	patterns    []string                    // package patterns (e.g. "./...", "./pkg/calc")
+	buildTags   string                      // optional comma-separated build tags for go list / go test
+	fileFilter  func(string) bool           // optional pre-typecheck filter restricting packages to those containing matching files
+	sourceCache map[string][]byte           // file path → source bytes
+	importPaths map[string]string           // file path → import path
+	pkgMeta     map[string]pkgMeta          // import path → package test/cgo metadata from go list
+	cacheInfo   map[string]PackageCacheInfo // import path → cache metadata
+	goEnv       GoEnvInfo
 	packages    []goPackage
+}
+
+// GoEnv returns Go toolchain environment settings observed during DiscoverAllContext.
+func (e *Engine) GoEnv() GoEnvInfo {
+	return e.goEnv
+}
+
+// PackageCacheInfo returns cache fingerprint metadata for importPath, if known.
+func (e *Engine) PackageCacheInfo(importPath string) (PackageCacheInfo, bool) {
+	info, ok := e.cacheInfo[importPath]
+	return info, ok
+}
+
+// SourceBytes returns cached source bytes for filePath if already read during discovery.
+func (e *Engine) SourceBytes(filePath string) []byte {
+	return e.sourceCache[filePath]
 }
 
 // SetBuildTags configures build tags forwarded to `go list` and `go test -c`.
@@ -98,6 +164,7 @@ func NewEngine(patterns []string, rules ...Rule) *Engine {
 		sourceCache: make(map[string][]byte),
 		importPaths: make(map[string]string),
 		pkgMeta:     make(map[string]pkgMeta),
+		cacheInfo:   make(map[string]PackageCacheInfo),
 	}
 }
 
@@ -145,18 +212,20 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 		return nil, ctx.Err()
 	}
 
-	type archResult struct {
-		arch string
-		err  error
+	type envResult struct {
+		env GoEnvInfo
+		err error
 	}
-	archCh := make(chan archResult, 1)
+	envCh := make(chan envResult, 1)
 	go func() {
-		out, err := process.Command(ctx, "go", "env", "GOARCH").Output()
+		out, err := process.Command(ctx, "go", "env",
+			"GOARCH", "GOOS", "GOVERSION", "CGO_ENABLED", "GOEXPERIMENT", "GOCACHE", "GOFLAGS",
+		).Output()
 		if err != nil {
-			archCh <- archResult{err: fmt.Errorf("go env GOARCH: %w", err)}
+			envCh <- envResult{err: fmt.Errorf("go env: %w", err)}
 			return
 		}
-		archCh <- archResult{arch: strings.TrimSpace(string(out))}
+		envCh <- envResult{env: parseGoEnvLines(string(out))}
 	}()
 
 	fset := token.NewFileSet()
@@ -185,13 +254,14 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	ar := <-archCh
-	if ar.err != nil {
-		return nil, ar.err
+	er := <-envCh
+	if er.err != nil {
+		return nil, er.err
 	}
-	sizes := types.SizesFor("gc", ar.arch)
+	e.goEnv = er.env
+	sizes := types.SizesFor("gc", er.env.GOARCH)
 	if sizes == nil {
-		return nil, fmt.Errorf("unsupported target architecture %q", ar.arch)
+		return nil, fmt.Errorf("unsupported target architecture %q", er.env.GOARCH)
 	}
 	var points []CheckPoint
 	for _, pkg := range activePkgs {
@@ -214,6 +284,7 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 			path := paths[file]
 			src := e.sourceCache[path]
 			si := buildSkipInfo(fset, file, src)
+			var exprSpans map[int][2]string
 			for _, r := range e.rules {
 				var pts []CheckPoint
 				if typed, ok := r.(interface {
@@ -228,6 +299,13 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 					pts[i].RuleName = r.Name()
 					if !si.shouldSkip(pts[i].Line) {
 						pts[i].SourceLine = extractSourceLine(fset, file, src, pts[i].Line)
+						if exprSpans == nil { //offby:skip -- lazy per-file AST operand span cache
+							exprSpans = extractBinaryOperandExprs(fset, file, src)
+						}
+						if lr, ok := exprSpans[pts[i].NodeID]; ok {
+							pts[i].LHSExpr = lr[0]
+							pts[i].RHSExpr = lr[1]
+						}
 						points = append(points, pts[i])
 					}
 				}
@@ -289,6 +367,99 @@ func (e *Engine) typeImporterFor(ctx context.Context, fset *token.FileSet, activ
 	}), nil
 }
 
+// ResolveTestBuildIDs queries `go list -e -deps -test -export -json` on demand for
+// importPaths and populates TestMainBuildID and TestDepBuildIDs on PackageCacheInfo.
+func (e *Engine) ResolveTestBuildIDs(ctx context.Context, importPaths []string) error {
+	var targets []string
+	testMainToPkg := make(map[string]string, len(importPaths))
+	for _, imp := range importPaths {
+		info, ok := e.cacheInfo[imp]
+		if !ok || !info.HasTests || info.TestDepsComplete || strings.HasPrefix(imp, "_/") { //offby:skip
+			continue
+		}
+		targets = append(targets, imp)
+		testMainToPkg[imp+".test"] = imp
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	args := []string{"list", "-e", "-deps", "-test", "-export", "-json"}
+	if e.buildTags != "" {
+		args = append(args, "-tags="+e.buildTags)
+	}
+	args = append(args, targets...)
+	out, err := process.Command(ctx, "go", args...).Output()
+	if err != nil {
+		return goListError(err)
+	}
+
+	allBuildIDs := make(map[string]string)
+	testMainBuildID := make(map[string]string, len(targets))
+	testMainDeps := make(map[string][]string, len(targets))
+
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for dec.More() {
+		var p goPackage
+		if err := dec.Decode(&p); err != nil {
+			return err
+		}
+		if p.Error == nil && p.BuildID != "" {
+			allBuildIDs[p.ImportPath] = p.BuildID
+		}
+		if basePkg, isMain := testMainToPkg[p.ImportPath]; isMain && p.ForTest == "" && p.Error == nil && p.BuildID != "" {
+			testMainBuildID[basePkg] = p.BuildID
+			testMainDeps[basePkg] = p.Deps
+		}
+	}
+
+	for _, imp := range targets {
+		mainID := testMainBuildID[imp]
+		if mainID == "" {
+			continue
+		}
+		deps := testMainDeps[imp]
+		depIDs := make(map[string]string, len(deps))
+		complete := true
+		for _, dep := range deps {
+			if dep == "unsafe" || dep == "C" {
+				continue
+			}
+			bid := allBuildIDs[dep]
+			if bid == "" {
+				complete = false
+				break
+			}
+			depIDs[dep] = bid
+		}
+		if complete {
+			info := e.cacheInfo[imp]
+			info.TestMainBuildID = mainID
+			info.TestDepBuildIDs = depIDs
+			info.TestDepsComplete = true
+			e.cacheInfo[imp] = info
+		}
+	}
+	return nil
+}
+
+func parseGoEnvLines(raw string) GoEnvInfo {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var vals [7]string
+	for i := 0; i < len(vals) && i < len(lines); i++ { //offby:skip
+		vals[i] = strings.TrimSpace(lines[i])
+	}
+	return GoEnvInfo{
+		GOARCH:       vals[0],
+		GOOS:         vals[1],
+		GOVERSION:    vals[2],
+		CGO_ENABLED:  vals[3],
+		GOEXPERIMENT: vals[4],
+		GOCACHE:      vals[5],
+		GOFLAGS:      vals[6],
+	}
+}
+
 type mappedImporter struct {
 	base  types.Importer
 	paths map[string]string
@@ -333,6 +504,7 @@ func (e *Engine) resolveFilesContext(ctx context.Context) ([]string, error) {
 	}
 	e.packages = nil
 	e.pkgMeta = make(map[string]pkgMeta)
+	e.cacheInfo = make(map[string]PackageCacheInfo)
 	var files []string
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for dec.More() {
@@ -343,13 +515,26 @@ func (e *Engine) resolveFilesContext(ctx context.Context) ([]string, error) {
 		if err := checkGoVersion(pkg.Module); err != nil {
 			return nil, err
 		}
+		hasTests := len(pkg.TestGoFiles) > 0 || len(pkg.XTestGoFiles) > 0
 		e.packages = append(e.packages, pkg)
 		e.pkgMeta[pkg.ImportPath] = pkgMeta{
 			dir:          pkg.Dir,
-			hasTests:     len(pkg.TestGoFiles) > 0 || len(pkg.XTestGoFiles) > 0,
+			hasTests:     hasTests,
 			hasCgo:       len(pkg.CgoFiles) > 0,
 			testGoFiles:  pkg.TestGoFiles,
 			xtestGoFiles: pkg.XTestGoFiles,
+		}
+		goVer := ""
+		if pkg.Module != nil {
+			goVer = pkg.Module.GoVersion
+		}
+		e.cacheInfo[pkg.ImportPath] = PackageCacheInfo{
+			ImportPath: pkg.ImportPath,
+			Dir:        pkg.Dir,
+			Root:       pkg.Root,
+			GoVersion:  goVer,
+			HasTests:   hasTests,
+			LocalFiles: collectPackageLocalFiles(pkg),
 		}
 		for _, f := range append(append([]string{}, pkg.GoFiles...), pkg.CgoFiles...) {
 			path := filepath.Join(pkg.Dir, f)
@@ -358,6 +543,61 @@ func (e *Engine) resolveFilesContext(ctx context.Context) ([]string, error) {
 		}
 	}
 	return files, ctx.Err()
+}
+
+func collectPackageLocalFiles(pkg goPackage) []string {
+	groups := [][]string{
+		pkg.GoFiles,
+		pkg.CgoFiles,
+		pkg.CFiles,
+		pkg.CXXFiles,
+		pkg.MFiles,
+		pkg.HFiles,
+		pkg.FFiles,
+		pkg.SFiles,
+		pkg.SwigFiles,
+		pkg.SwigCXXFiles,
+		pkg.SysoFiles,
+		pkg.EmbedFiles,
+		pkg.TestGoFiles,
+		pkg.XTestGoFiles,
+		pkg.TestEmbedFiles,
+		pkg.XTestEmbedFiles,
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, g := range groups {
+		for _, f := range g {
+			if f == "" || seen[f] { //offby:skip
+				continue
+			}
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func extractBinaryOperandExprs(fset *token.FileSet, file *ast.File, src []byte) map[int][2]string {
+	spans := make(map[int][2]string)
+	nodeID := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		bin, ok := n.(*ast.BinaryExpr)
+		if !ok {
+			return true
+		}
+		xStart := fset.Position(bin.X.Pos()).Offset
+		xEnd := fset.Position(bin.X.End()).Offset
+		yStart := fset.Position(bin.Y.Pos()).Offset
+		yEnd := fset.Position(bin.Y.End()).Offset
+		spans[nodeID] = [2]string{
+			strings.TrimSpace(string(src[xStart:xEnd])),
+			strings.TrimSpace(string(src[yStart:yEnd])),
+		}
+		nodeID++
+		return true
+	})
+	return spans
 }
 
 // --- //offby:skip directive support ---

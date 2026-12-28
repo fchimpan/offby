@@ -21,6 +21,7 @@ import (
 type Result struct {
 	Point    CheckPoint
 	Passed   bool
+	Cached   bool
 	Duration time.Duration
 	Output   string
 	TimedOut bool
@@ -40,6 +41,7 @@ type Summary struct {
 	Gaps     int
 	Errors   int
 	Canceled int
+	Cached   int
 	Duration time.Duration
 	Results  []Result
 }
@@ -49,9 +51,11 @@ type RunnerConfig struct {
 	Workers             int
 	Timeout             time.Duration
 	AutoTimeout         bool   // scale per-package timeout from VerifyBaseline duration, capped by Timeout
+	Count               int    // -test.count value forwarded to test binaries (defaults to 1 when <= 0)
 	Run                 string // -run regex passed to go test
 	Short               bool   // pass -test.short to test binaries
 	SkipRouteCollection bool   // skip collecting per-check baseline test routes (e.g., -cover mode)
+	CollectTestLog      bool   // pass -test.testlogfile to collect runtime env/file inputs for test caching
 }
 
 // ProgressFunc is called after each check completes. It may be nil.
@@ -301,16 +305,27 @@ func effectiveTimeout(pkg *InstrumentedPackage, cfg RunnerConfig) time.Duration 
 }
 
 func testArgs(cfg RunnerConfig) []string {
-	return testArgsWithTimeout(cfg.Timeout, cfg.Run, cfg.Short)
+	return testArgsWithOptions(cfg.Timeout, cfg.Count, cfg.Run, cfg.Short, "")
 }
 
 func testArgsWithTimeout(timeout time.Duration, run string, short bool) []string {
-	args := []string{"-test.failfast", "-test.count=1", fmt.Sprintf("-test.timeout=%s", timeout+testTimeoutBackstop)}
+	return testArgsWithOptions(timeout, 1, run, short, "")
+}
+
+func testArgsWithOptions(timeout time.Duration, count int, run string, short bool, testlogPath string) []string {
+	args := []string{
+		"-test.failfast",
+		fmt.Sprintf("-test.count=%d", max(1, count)),
+		fmt.Sprintf("-test.timeout=%s", timeout+testTimeoutBackstop),
+	}
 	if short {
 		args = append(args, "-test.short")
 	}
 	if run != "" {
 		args = append(args, "-test.run", run)
+	}
+	if testlogPath != "" {
+		args = append(args, "-test.testlogfile="+testlogPath)
 	}
 	return args
 }
@@ -343,7 +358,7 @@ launch:
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			var hitPath, testsPath, sitesPath string
+			var hitPath, testsPath, sitesPath, testlogPath string
 			if p.TempDir != "" {
 				hitPath = filepath.Join(p.TempDir, "baseline.hits")
 				sitesPath = filepath.Join(p.TempDir, "baseline.sites")
@@ -352,13 +367,18 @@ launch:
 					testsPath = filepath.Join(p.TempDir, "baseline.tests")
 					_ = os.Remove(testsPath)
 				}
+				if cfg.CollectTestLog {
+					testlogPath = p.nextTestLogPath("baseline")
+					_ = os.Remove(testlogPath)
+				}
 			}
 
 			baseStart := time.Now()
 			testCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 			defer cancel()
 
-			cmd := process.Command(testCtx, p.BinaryPath, testArgs(cfg)...)
+			args := testArgsWithOptions(cfg.Timeout, cfg.Count, cfg.Run, cfg.Short, testlogPath)
+			cmd := process.Command(testCtx, p.BinaryPath, args...)
 			cmd.Dir = p.Dir
 			cmd.Env = append(os.Environ(),
 				"OFFBY_ID=0",
@@ -374,6 +394,9 @@ launch:
 			)
 			output, err := process.CombinedOutput(cmd, 64<<10)
 			if err != nil {
+				if testlogPath != "" {
+					_ = os.Remove(testlogPath)
+				}
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("package %s: baseline tests failed: %w\n%s", p.ImportPath, err, trimBaselineOutput(output))
@@ -404,6 +427,12 @@ launch:
 					p.CheckRoutes = ParseBaselineTestRoutes(routeData)
 				}
 				_ = os.Remove(testsPath)
+			}
+			if testlogPath != "" {
+				if logData, rerr := os.ReadFile(testlogPath); rerr == nil {
+					p.recordBaselineTestLog(logData)
+				}
+				_ = os.Remove(testlogPath)
 			}
 		}(pkg)
 	}
@@ -500,7 +529,12 @@ func execCheckProcess(ctx context.Context, pkg *InstrumentedPackage, r Result, c
 	testCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, runFilter, cfg.Short)...)
+	var testlogPath string
+	if cfg.CollectTestLog && pkg.TempDir != "" {
+		testlogPath = pkg.nextTestLogPath(fmt.Sprintf("check.%d", pt.CheckID))
+		_ = os.Remove(testlogPath)
+	}
+	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithOptions(timeout, cfg.Count, runFilter, cfg.Short, testlogPath)...)
 	cmd.Dir = pkg.Dir
 	var loopPath, flipPath string
 	var loopBound, pkgLoopBound uint64
@@ -529,6 +563,12 @@ func execCheckProcess(ctx context.Context, pkg *InstrumentedPackage, r Result, c
 		"OFFBY_FLIP_FILE="+flipPath,
 	)
 	output, err := process.CombinedOutput(cmd, 64<<10)
+	if testlogPath != "" {
+		if logData, rerr := os.ReadFile(testlogPath); rerr == nil {
+			pkg.recordCheckTestLog(logData)
+		}
+		_ = os.Remove(testlogPath)
+	}
 
 	loopDetected := false
 	if loopPath != "" {
@@ -553,6 +593,9 @@ func execCheckProcess(ctx context.Context, pkg *InstrumentedPackage, r Result, c
 
 	canceled := ctx.Err() != nil
 	timedOut := !canceled && (loopDetected || errors.Is(testCtx.Err(), context.DeadlineExceeded))
+	if timedOut && !loopDetected {
+		pkg.markDeadlineTimeout()
+	}
 
 	r.Duration = time.Since(start)
 	r.Output = string(output)

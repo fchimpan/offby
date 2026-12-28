@@ -14,6 +14,8 @@ type Config struct {
 	Workers            int
 	Timeout            time.Duration
 	AutoTimeout        bool
+	Count              int
+	CountExplicit      bool
 	Verbose            bool
 	Run                string
 	Tags               string
@@ -39,6 +41,11 @@ func (c Config) ReportOptions() report.Options {
 		Threshold: c.Threshold,
 		Version:   c.Version,
 	}
+}
+
+// EffectiveCount returns the configured test execution count, defaulting to 1.
+func (c Config) EffectiveCount() int {
+	return max(1, c.Count)
 }
 
 // EffectiveFormat resolves the active output format.
@@ -67,6 +74,9 @@ func ValidateConfig(c Config) error {
 	}
 	if c.Timeout <= 0 {
 		return fmt.Errorf("-timeout must be > 0, got %s", c.Timeout)
+	}
+	if c.Count < 0 || (c.CountExplicit && c.Count < 1) {
+		return fmt.Errorf("-count must be >= 1, got %d", c.Count)
 	}
 	if math.IsNaN(c.Threshold) || math.IsInf(c.Threshold, 0) || c.Threshold < 0 || c.Threshold > 100 {
 		return fmt.Errorf("-threshold must be between 0 and 100, got %.1f", c.Threshold)

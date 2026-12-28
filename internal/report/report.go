@@ -141,11 +141,21 @@ func WriteLintSummaryLine(w io.Writer, s *linter.Summary) {
 	passed := s.Passed + s.TimedOut
 	dur := s.Duration.Round(time.Millisecond)
 	if s.Gaps == 0 && s.Errors == 0 && s.Canceled == 0 {
-		fmt.Fprintf(w, "offby: %d checks passed (0 gaps) in %s\n", s.Total, dur)
+		switch {
+		case s.Total > 0 && s.Cached == s.Total:
+			fmt.Fprintf(w, "offby: %d checks passed (0 gaps) (cached)\n", s.Total)
+		case s.Cached > 0:
+			fmt.Fprintf(w, "offby: %d checks passed (0 gaps) in %s (%d cached)\n", s.Total, dur, s.Cached)
+		default:
+			fmt.Fprintf(w, "offby: %d checks passed (0 gaps) in %s\n", s.Total, dur)
+		}
 		return
 	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%d passed", passed), fmt.Sprintf("%d gaps", s.Gaps))
+	if s.Cached > 0 {
+		parts = append(parts, fmt.Sprintf("%d cached", s.Cached))
+	}
 	if s.Errors > 0 {
 		parts = append(parts, fmt.Sprintf("%d errors", s.Errors))
 	}
@@ -167,9 +177,13 @@ func WriteVerboseCheck(w io.Writer, res linter.Result, rpc *RelPathCache) {
 	} else if res.Err != nil && !res.Canceled {
 		rulePrefix = "[error] "
 	}
-	fmt.Fprintf(w, "%s %s:%d:%d: %s%s (%.2fs)\n",
+	timing := fmt.Sprintf("(%.2fs)", res.Duration.Seconds())
+	if res.Cached {
+		timing = "(cached)"
+	}
+	fmt.Fprintf(w, "%s %s:%d:%d: %s%s %s\n",
 		statusOf(res), rpc.Get(res.Point.File), res.Point.Line, res.Point.Column,
-		rulePrefix, res.Point.Desc, res.Duration.Seconds())
+		rulePrefix, res.Point.Desc, timing)
 
 	if isGap {
 		code, caret := FormatSourceSnippet(res.Point.SourceLine, res.Point.Column, len(res.Point.Original.String()))

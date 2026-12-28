@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -10,6 +11,9 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/fchimpan/offby/internal/linter"
@@ -88,6 +92,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	showVersion := fs.Bool("version", false, "print version and exit")
 	workers := fs.Int("workers", runtime.NumCPU(), "max parallel package builds / test processes")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-check test timeout ceiling")
+	countFlag := fs.Int("count", 1, "run each test n times (setting -count=1 explicitly disables test caching)")
 	verbose := fs.Bool("v", false, "show every check result, code snippet, and test output")
 	runFlag := fs.String("run", "", "regexp to pass to go test -run")
 	tagsFlag := fs.String("tags", "", "comma-separated build tags to pass to go list and go test")
@@ -109,12 +114,15 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	timeoutExplicit := false
 	thresholdExplicit := false
+	countExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "threshold" {
+		switch f.Name {
+		case "threshold":
 			thresholdExplicit = true
-		}
-		if f.Name == "timeout" {
+		case "timeout":
 			timeoutExplicit = true
+		case "count":
+			countExplicit = true
 		}
 	})
 
@@ -142,6 +150,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Workers:            *workers,
 		Timeout:            *timeout,
 		AutoTimeout:        !timeoutExplicit,
+		Count:              *countFlag,
+		CountExplicit:      countExplicit,
 		Verbose:            *verbose,
 		Run:                *runFlag,
 		Tags:               *tagsFlag,
@@ -249,21 +259,92 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 	}
 
 	fmt.Fprintf(rep.Info(), "offby: discovered %d checks\n", len(points))
-	fmt.Fprintf(rep.Info(), "offby: instrumenting packages...\n")
 
-	pkgs, err := eng.InstrumentAll(points)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInstrumentation, err)
+	runStart := time.Now()
+	cs := openCacheSession(cfg, eng, rep.Info())
+	defer cs.Close()
+
+	pointsByPkg := make(map[string][]linter.CheckPoint)
+	var pkgOrder []string
+	for _, pt := range points {
+		if _, seen := pointsByPkg[pt.ImportPath]; !seen {
+			pkgOrder = append(pkgOrder, pt.ImportPath)
+		}
+		pointsByPkg[pt.ImportPath] = append(pointsByPkg[pt.ImportPath], pt)
 	}
-	defer linter.CleanupInstrumented(pkgs)
+	sort.Strings(pkgOrder)
 
-	fmt.Fprintf(rep.Info(), "offby: building test binaries...\n")
-	if err := eng.BuildTestBinaries(ctx, pkgs, cfg.Workers); err != nil {
-		return fmt.Errorf("%w: %w", ErrBuild, err)
+	cs.preparePreBuildIDs(ctx, pkgOrder)
+
+	cachedVerifyByPkg := make(map[string][]linter.Result)
+	cachedCoverByPkg := make(map[string][]linter.CoverageResult)
+
+	var uncachedPoints []linter.CheckPoint
+	for _, imp := range pkgOrder {
+		pkgPts := pointsByPkg[imp]
+		if cfg.Cover {
+			if covRes, hit := cs.tryPreBuildCover(imp, pkgPts); hit {
+				cachedCoverByPkg[imp] = covRes
+				continue
+			}
+		} else {
+			if verRes, hit := cs.tryPreBuildVerify(imp, pkgPts); hit {
+				cachedVerifyByPkg[imp] = verRes
+				continue
+			}
+		}
+		uncachedPoints = append(uncachedPoints, pkgPts...)
 	}
 
-	for _, pkg := range pkgs {
-		if pkg.NoTests {
+	var pkgs map[string]*linter.InstrumentedPackage
+	if len(uncachedPoints) > 0 {
+		fmt.Fprintf(rep.Info(), "offby: instrumenting packages...\n")
+		pkgs, err = eng.InstrumentAll(uncachedPoints)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrInstrumentation, err)
+		}
+		defer linter.CleanupInstrumented(pkgs)
+
+		fmt.Fprintf(rep.Info(), "offby: building test binaries...\n")
+		if err := eng.BuildTestBinaries(ctx, pkgs, cfg.Workers); err != nil {
+			return fmt.Errorf("%w: %w", ErrBuild, err)
+		}
+
+		for _, imp := range pkgOrder {
+			pkg, exists := pkgs[imp]
+			if !exists {
+				continue
+			}
+			id2, info, hasID2 := cs.computeAndRecordPostBuildID(pkg)
+			if !hasID2 {
+				continue
+			}
+			hit := false
+			if cfg.Cover {
+				if covRes, ok := cs.loadCoverFromID(info, id2, pkg.Checks); ok {
+					cachedCoverByPkg[imp] = covRes
+					hit = true
+				}
+			} else {
+				if verRes, ok := cs.loadVerifyFromID(info, id2, pkg.Checks); ok {
+					cachedVerifyByPkg[imp] = verRes
+					hit = true
+				}
+			}
+			if hit {
+				if pkg.TempDir != "" { //offby:skip
+					_ = os.RemoveAll(pkg.TempDir)
+					pkg.TempDir = ""
+				}
+				delete(pkgs, imp)
+			}
+		}
+
+		for _, imp := range pkgOrder {
+			pkg, exists := pkgs[imp]
+			if !exists || !pkg.NoTests {
+				continue
+			}
 			if cfg.Cover {
 				fmt.Fprintf(rep.Info(), "offby: package %s has no test files\n", pkg.ImportPath)
 			} else {
@@ -276,18 +357,25 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 		Workers:             cfg.Workers,
 		Timeout:             cfg.Timeout,
 		AutoTimeout:         cfg.AutoTimeout,
+		Count:               cs.effectiveCount,
 		Run:                 cfg.Run,
 		Short:               cfg.Short,
 		SkipRouteCollection: cfg.Cover,
+		CollectTestLog:      cs.enabled(),
 	}
 
-	fmt.Fprintf(rep.Info(), "offby: verifying baseline (tests must pass unmodified)...\n")
-	if err := linter.VerifyBaseline(ctx, pkgs, runCfg); err != nil {
-		return baselineErr(ctx, err)
+	if len(pkgs) > 0 {
+		fmt.Fprintf(rep.Info(), "offby: verifying baseline (tests must pass unmodified)...\n")
+		if err := linter.VerifyBaseline(ctx, pkgs, runCfg); err != nil {
+			return baselineErr(ctx, err)
+		}
 	}
 
 	if cfg.Cover {
-		summary, err := linter.CollectCoverage(pkgs)
+		if ctx.Err() != nil {
+			return ErrInterrupted
+		}
+		summary, err := collectAndSaveCoverage(ctx, pkgs, pkgOrder, cachedCoverByPkg, cs)
 		if err != nil {
 			return err
 		}
@@ -295,10 +383,53 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 		return nil
 	}
 
-	fmt.Fprintf(rep.Info(), "offby: running checks with %d workers, %s timeout ceiling\n", cfg.Workers, cfg.Timeout)
+	if len(pkgs) == 0 && ctx.Err() != nil { //offby:skip
+		return ErrInterrupted
+	}
 
-	summary := linter.RunInstrumented(ctx, pkgs, runCfg, rep.ProgressFunc())
+	totalChecks := len(points)
+	baseProgress := rep.ProgressFunc()
+	var progMu sync.Mutex
+	progDone := 0
+	emitProgress := func(res linter.Result) {
+		if baseProgress == nil {
+			return
+		}
+		progMu.Lock()
+		progDone++
+		done := progDone
+		progMu.Unlock()
+		baseProgress(res, done, totalChecks)
+	}
 
+	if ctx.Err() == nil { //offby:skip
+		for _, imp := range pkgOrder {
+			for _, res := range cachedVerifyByPkg[imp] {
+				emitProgress(res)
+			}
+		}
+	}
+
+	var freshByPkg map[string][]linter.Result
+	if len(pkgs) > 0 {
+		fmt.Fprintf(rep.Info(), "offby: running checks with %d workers, %s timeout ceiling\n", cfg.Workers, cfg.Timeout)
+		var wrappedProgress linter.ProgressFunc
+		if baseProgress != nil {
+			wrappedProgress = func(res linter.Result, _, _ int) {
+				emitProgress(res)
+			}
+		}
+		freshSummary := linter.RunInstrumented(ctx, pkgs, runCfg, wrappedProgress)
+		freshByPkg = make(map[string][]linter.Result, len(pkgs))
+		for _, res := range freshSummary.Results {
+			freshByPkg[res.Point.ImportPath] = append(freshByPkg[res.Point.ImportPath], res)
+		}
+		if ctx.Err() == nil { //offby:skip
+			cs.savePassingPackages(ctx, pkgs, pkgOrder, freshByPkg)
+		}
+	}
+
+	summary := mergeVerificationSummary(pkgOrder, cachedVerifyByPkg, freshByPkg, time.Since(runStart))
 	rep.Summary(summary)
 
 	if ctx.Err() != nil {
@@ -307,6 +438,83 @@ func run(ctx context.Context, cfg Config, stdout, stderr io.Writer) (retErr erro
 	}
 
 	return evaluateSummary(summary, cfg.Threshold)
+}
+
+func collectAndSaveCoverage(
+	ctx context.Context,
+	pkgs map[string]*linter.InstrumentedPackage,
+	pkgOrder []string,
+	cachedByPkg map[string][]linter.CoverageResult,
+	cs *cacheSession,
+) (*linter.CoverageSummary, error) {
+	freshByPkg := make(map[string][]linter.CoverageResult, len(pkgs))
+	if len(pkgs) > 0 { //offby:skip -- 0-iteration fast path when all packages hit cache
+		fresh, err := linter.CollectCoverage(pkgs)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range fresh.Results {
+			freshByPkg[r.Point.ImportPath] = append(freshByPkg[r.Point.ImportPath], r)
+		}
+		cs.saveCoveragePackages(ctx, pkgs, pkgOrder, freshByPkg)
+	}
+
+	merged := &linter.CoverageSummary{Results: []linter.CoverageResult{}}
+	for _, imp := range pkgOrder {
+		merged.Results = append(merged.Results, cachedByPkg[imp]...)
+		merged.Results = append(merged.Results, freshByPkg[imp]...)
+	}
+	slices.SortFunc(merged.Results, func(x, y linter.CoverageResult) int {
+		a, b := x.Point, y.Point
+		return cmp.Or(
+			cmp.Compare(a.File, b.File),
+			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(a.Column, b.Column),
+			cmp.Compare(a.ImportPath, b.ImportPath),
+		)
+	})
+	merged.Total = len(merged.Results)
+	for _, r := range merged.Results {
+		if r.Boundary != nil && r.Boundary.Status == "covered" { //offby:skip -- r.Boundary is non-nil invariant
+			merged.Covered++
+		}
+	}
+	return merged, nil
+}
+
+func mergeVerificationSummary(
+	pkgOrder []string,
+	cachedByPkg, freshByPkg map[string][]linter.Result,
+	elapsed time.Duration,
+) *linter.Summary {
+	var all []linter.Result
+	for _, imp := range pkgOrder {
+		all = append(all, cachedByPkg[imp]...)
+		all = append(all, freshByPkg[imp]...)
+	}
+	s := &linter.Summary{
+		Total:    len(all),
+		Duration: elapsed,
+		Results:  all,
+	}
+	for _, r := range all {
+		if r.Cached {
+			s.Cached++
+		}
+		switch {
+		case r.Canceled:
+			s.Canceled++
+		case r.Err != nil:
+			s.Errors++
+		case r.TimedOut:
+			s.TimedOut++
+		case r.Passed:
+			s.Passed++
+		default:
+			s.Gaps++
+		}
+	}
+	return s
 }
 
 func evaluateSummary(summary *linter.Summary, threshold float64) error {

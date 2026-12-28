@@ -31,7 +31,7 @@ offby: 1 checks passed (0 gaps) in 9ms
 
 `go test -cover` only checks whether a line *executed*, not whether its boundary values or return values were *verified*. `offby` works like **`go vet` / `golangci-lint` for your test suite**:
 
-- **Linter-fast (single compile)** — Compiles one instrumented test binary per package. Unreached checks (`[uncovered]`) and ordered comparisons whose `a == b` boundary was never exercised (`[boundary-miss]`) are diagnosed **instantly from a single baseline pass without spawning extra test processes**.
+- **Linter-fast (single compile & `go test`-grade cache)** — Compiles one instrumented test binary per package. Unreached checks (`[uncovered]`) and ordered comparisons whose `a == b` boundary was never exercised (`[boundary-miss]`) are diagnosed **instantly from a single baseline pass without spawning extra test processes**, and verified packages are cached automatically using `go test`'s two-level `BuildID` + `-test.testlogfile` (`getenv` / `open` / `stat`) mechanism (use `-count=1` to bypass or `go clean -testcache` to expire).
 - **Runtime value & test-site hints, not guesswork** — Reports the exact boundary value missing and which test to update (`boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (adult_test.go:8)`) or the exact test and line where a condition flipped yet passed (`flipped in TestCheckAccess (auth_test.go:24, true -> false)`).
 - **Pinpoint `file.go:line` targets** — Lint an entire repo (`./...`), only changed lines (`-diff origin/main`), a single file (`calc.go`), or one line (`calc.go:18`).
 - **High signal, zero config** — Targets only comparison boundaries (`>`, `>=`, `<`, `<=`) and equality checks (`==`, `!=`). Automatically skips generated code, constant checks, equivalent clamps/min-max (`if x < y { x = y }`), and idiomatic error propagation (`if err != nil { return err }`).
@@ -139,6 +139,9 @@ offby -diff origin/main ./...
 
 # Verbose mode: show PASS/FAIL for every check, source snippet with ^ caret, and go test output
 offby -v ./pkg/calc
+
+# Force a fresh uncached run (same idiom as `go test -count=1`)
+offby -count=1 ./...
 
 # Only run tests matching a regexp
 offby -run TestCheckAccess ./pkg/auth
@@ -262,6 +265,7 @@ Positional arguments default to `./...` and accept Go package patterns (`./...`,
 | Flag | Default | Description |
 |---|---|---|
 | `-cover` | `false` | Report boundary coverage and stop after the baseline pass (exits `0`) |
+| `-count` | `1` | Run each test `n` times. Setting `-count=1` (or `GOFLAGS=-count=1`) explicitly disables test result caching, matching `go test` |
 | `-diff` | | Only lint lines changed relative to this git ref (e.g. `origin/main`, `HEAD`) |
 | `-format` | `lint` | Output format: `lint`, `json`, `github`, or `sarif` |
 | `-json` | `false` | Shorthand for `-format json` (add `-v` for streaming NDJSON) |
@@ -292,9 +296,16 @@ For example, a run with 96.9% verified and no execution errors returns `0` with 
 
 If the baseline times out, try `offby -timeout 3m ./...`. This gives each package baseline and each test process up to three minutes. The full run can take longer.
 
+### Test Result Caching (`go test`-Compatible)
+
+Like `go test` in package list mode, `offby` automatically caches verified package results (0 gaps, 0 errors) and `-cover` baselines so repeat runs across multi-package repositories skip `go test -c` compilation and test execution (`(cached)`):
+
+- **Two-level `BuildID` + `testlogfile` invalidation** — Cache keys incorporate the `offby` binary digest, package source/test/embed SHA-256 digests, transitive test dependency `BuildID`s from `go list`, and runtime environment variables (`os.Getenv`) and module-local files (`os.Open`, `os.Stat`, `os.Chdir`) recorded via Go's `-test.testlogfile` protocol (enforcing Go's 2-second `ModTimeCutoff` against sub-second mtime races).
+- **Idiomatic controls** — Pass `-count=1` (or `GOFLAGS=-count=1`) to bypass caching for a run, run `go clean -testcache` to expire cached entries via `$GOCACHE/testexpire.txt`, set `GOCACHE=off` or `OFFBY_CACHE=off` to disable caching, or set `GODEBUG=gocachetest=1` to inspect cache hit/miss reasons on `stderr`.
+
 ### JSON Output (`-format json` / `-json`)
 
-- `offby -format json` — Single summary object (`total`, `passed`, `timed_out`, `gaps`, `errors`, `canceled`, `verified_rate`, `duration`, `results`) where each result reports `status` (`passed`, `gap`, `timeout`, `error`, `canceled`), `rule` (`boundary-miss`, `weak-assertion`, `uncovered`, `no-tests`), `boundary` operand samples & reaching `tests` call sites (`test`, `file`, `line`), and `flips` test call sites (`test`, `file`, `line`, `original`, `flipped`, `value`).
+- `offby -format json` — Single summary object (`total`, `passed`, `timed_out`, `gaps`, `errors`, `canceled`, `cached`, `verified_rate`, `duration`, `results`) where each result reports `status` (`passed`, `gap`, `timeout`, `error`, `canceled`), `cached` (`true` when satisfied from cache), `rule` (`boundary-miss`, `weak-assertion`, `uncovered`, `no-tests`), `boundary` operand samples & reaching `tests` call sites (`test`, `file`, `line`), and `flips` test call sites (`test`, `file`, `line`, `original`, `flipped`, `value`).
 - `offby -format json -v` — Streaming NDJSON (one result line per check, followed by final summary).
 - `offby -cover -format json` — Single boundary coverage object (`total`, `covered`, `boundary_coverage`, `results`).
 - `offby -dry-run -format json` — Array of discovered check locations (`file`, `package`, `line`, `column`, `original`, `replacement`, `desc`, `source`).
