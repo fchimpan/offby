@@ -101,14 +101,37 @@ func TestActionYML_InstallChecksumAndShallowPRAndSARIF(t *testing.T) {
 		"OFFBY_RELEASE_BASE_URL=file://"+filepath.ToSlash(filepath.Join(tmp, "releases")),
 	)
 
-	// 1. Verify install succeeds with valid SHA-256 checksum.
+	// 1. Verify install with INPUT_VERSION=auto pins directly to ACTION_REF (v0.9.9)
+	// and enforces SLSA attestation verification via gh attestation verify when requested.
+	mockBinDir := filepath.Join(tmp, "mock-bin")
+	if err := os.MkdirAll(mockBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	attestLog := filepath.Join(tmp, "attest.log")
+	mockGH := filepath.Join(mockBinDir, "gh")
+	mockGHScript := `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "` + attestLog + `"
+if [ "${MOCK_GH_FAIL:-0}" = "1" ]; then
+  echo "attestation verification failed" >&2
+  exit 1
+fi
+`
+	if err := os.WriteFile(mockGH, []byte(mockGHScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	ghPathFile := filepath.Join(tmp, "github_path")
 	if err := os.WriteFile(ghPathFile, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("bash", "-c", installScript)
 	cmd.Env = append(baseEnv,
-		"INPUT_VERSION=v0.9.9",
+		"PATH="+mockBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"INPUT_VERSION=auto",
+		"ACTION_REF=v0.9.9",
+		"INPUT_VERIFY_ATTESTATION=true",
+		"INPUT_GITHUB_TOKEN=dummy-token",
 		"ACTION_PATH="+repoRoot,
 		"GITHUB_PATH="+ghPathFile,
 	)
@@ -122,6 +145,39 @@ func TestActionYML_InstallChecksumAndShallowPRAndSARIF(t *testing.T) {
 	installedDir := strings.TrimSpace(string(installedDirBytes))
 	if _, err := os.Stat(filepath.Join(installedDir, "offby")); err != nil {
 		t.Fatalf("installed offby binary missing: %v", err)
+	}
+	attestCalls, err := os.ReadFile(attestLog)
+	if err != nil {
+		t.Fatalf("expected gh attestation verify calls to be logged: %v", err)
+	}
+	for _, wantArg := range []string{
+		"attestation verify",
+		"checksums.txt",
+		archiveName,
+		"--repo fchimpan/offby",
+		"--signer-workflow fchimpan/offby/.github/workflows/release.yml",
+		"--source-ref refs/tags/v0.9.9",
+		"--deny-self-hosted-runners",
+	} {
+		if !strings.Contains(string(attestCalls), wantArg) {
+			t.Errorf("attestation invocation missing %q:\n%s", wantArg, string(attestCalls))
+		}
+	}
+
+	// 1b. Verify install fails closed when SLSA attestation verification fails.
+	failAttestCmd := exec.Command("bash", "-c", installScript)
+	failAttestCmd.Env = append(baseEnv,
+		"PATH="+mockBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"MOCK_GH_FAIL=1",
+		"INPUT_VERSION=auto",
+		"ACTION_REF=v0.9.9",
+		"INPUT_VERIFY_ATTESTATION=true",
+		"INPUT_GITHUB_TOKEN=dummy-token",
+		"ACTION_PATH="+repoRoot,
+		"GITHUB_PATH="+ghPathFile,
+	)
+	if out, err := failAttestCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "attestation verification failed") {
+		t.Fatalf("expected attestation failure to abort install, got err=%v\n%s", err, string(out))
 	}
 
 	// 2. Verify install rejects tampered checksums.txt.

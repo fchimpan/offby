@@ -30,9 +30,8 @@ jobs:
 
       - name: Dogfood SARIF 2.1.0 output
         id: sarif
-        uses: ./
+        uses: $/
         with:
-          version: source
           targets: ${{ github.event_name == 'pull_request' && './...' || './internal/report' }}
           format: sarif
           cover: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
@@ -48,14 +47,14 @@ jobs:
 
       - name: Gate PR diff with GitHub annotations
         if: github.event_name == 'pull_request'
-        uses: ./
+        uses: $/
         with:
           version: source
           timeout: 3m
 
       - name: Audit boundary coverage on main
         if: github.event_name != 'pull_request'
-        uses: ./
+        uses: $/
         with:
           version: source
           cover: 'true'

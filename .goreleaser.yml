@@ -23,14 +23,20 @@ builds:
       - -s -w -X github.com/fchimpan/offby/internal/cli.version={{.Version}} -X github.com/fchimpan/offby/internal/cli.commit={{.ShortCommit}} -X github.com/fchimpan/offby/internal/cli.date={{.Date}}
 
 archives:
-  - format: tar.gz
+  - formats:
+      - tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats:
+          - zip
 
 checksum:
   name_template: "checksums.txt"
+
+release:
+  preflight:
+    fail_on_error: true
 
 changelog:
   sort: asc

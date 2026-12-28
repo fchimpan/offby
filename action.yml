@@ -48,11 +48,15 @@ inputs:
     required: false
     default: ''
   version:
-    description: 'offby version to run ("latest", a release tag like "v0.9.1", or "source" to build from this action checkout)'
+    description: 'offby version to run ("auto" matches the pinned action release tag or builds from local checkout, "latest", a release tag like "v0.11.1", or "source")'
     required: false
-    default: 'latest'
+    default: 'auto'
+  verify-attestation:
+    description: 'Verify GitHub SLSA build provenance attestation via gh attestation verify ("auto", "true", or "false")'
+    required: false
+    default: 'auto'
   github-token:
-    description: 'GitHub token used to resolve the latest release without API rate limits'
+    description: 'GitHub token used for release resolution and SLSA attestation verification'
     required: false
     default: ${{ github.token }}
 
@@ -72,8 +76,10 @@ runs:
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
         ACTION_PATH: ${{ github.action_path }}
+        ACTION_REF: ${{ github.action_ref }}
       run: |
         set -euo pipefail
 
@@ -104,12 +110,9 @@ runs:
         INSTALL_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/offby-bin.XXXXXX")"
         echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
 
-        REQ_VERSION="${INPUT_VERSION:-latest}"
-
-        if [ "${REQ_VERSION}" = "source" ]; then
+        build_from_action_source() {
           (cd "${ACTION_PATH}" && go build -o "${INSTALL_DIR}/offby${EXE}" ./cmd/offby)
-          exit 0
-        fi
+        }
 
         resolve_latest_tag() {
           local tag=""
@@ -130,6 +133,77 @@ runs:
           fi
           printf '%s' "${tag}"
         }
+
+        resolve_tag_for_commit() {
+          local sha="$1"
+          local auth_args=()
+          if [ -n "${INPUT_GITHUB_TOKEN:-}" ]; then
+            auth_args=(-H "Authorization: Bearer ${INPUT_GITHUB_TOKEN}")
+          fi
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            ${auth_args[@]+"${auth_args[@]}"} \
+            "https://api.github.com/repos/fchimpan/offby/git/matching-refs/tags/v" 2>/dev/null \
+            | tr -d '\n ' \
+            | sed 's/},{/}\n{/g' \
+            | awk -v sha="${sha}" '
+                index($0, "\"sha\":\"" sha "\"") > 0 {
+                  if (match($0, /"ref":"refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?"/)) {
+                    s = substr($0, RSTART + 17, RLENGTH - 18)
+                    print s
+                    exit
+                  }
+                }
+              ' || true
+        }
+
+        # Releases >= v0.11.1 publish SLSA build provenance attestations via actions/attest-build-provenance.
+        is_attested_release_tag() {
+          local ver="${1#v}"
+          ver="${ver%%-*}"
+          local major minor patch
+          IFS='.' read -r major minor patch <<< "${ver}"
+          if [ "${major:-0}" -gt 0 ]; then
+            return 0
+          fi
+          if [ "${minor:-0}" -gt 11 ]; then
+            return 0
+          fi
+          if [ "${minor:-0}" -eq 11 ] && [ "${patch:-0}" -ge 1 ]; then
+            return 0
+          fi
+          return 1
+        }
+
+        REQ_VERSION="${INPUT_VERSION:-auto}"
+        if [ "${REQ_VERSION}" = "auto" ]; then
+          if [ -z "${ACTION_REF:-}" ]; then
+            if [ -f "${ACTION_PATH}/cmd/offby/main.go" ]; then
+              build_from_action_source
+              exit 0
+            fi
+            REQ_VERSION="latest"
+          elif [[ "${ACTION_REF}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            REQ_VERSION="v${ACTION_REF#v}"
+          elif [[ "${ACTION_REF}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            RESOLVED_SHA_TAG="$(resolve_tag_for_commit "${ACTION_REF}")"
+            if [ -n "${RESOLVED_SHA_TAG}" ]; then
+              REQ_VERSION="${RESOLVED_SHA_TAG}"
+            elif [ -f "${ACTION_PATH}/cmd/offby/main.go" ]; then
+              build_from_action_source
+              exit 0
+            else
+              REQ_VERSION="${ACTION_REF}"
+            fi
+          else
+            REQ_VERSION="latest"
+          fi
+        fi
+
+        if [ "${REQ_VERSION}" = "source" ]; then
+          build_from_action_source
+          exit 0
+        fi
 
         TAG=""
         if [ "${REQ_VERSION}" = "latest" ]; then
@@ -177,6 +251,44 @@ runs:
         if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
           echo "::error title=offby::SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
           exit 2
+        fi
+
+        VERIFY_MODE="${INPUT_VERIFY_ATTESTATION:-auto}"
+        SHOULD_VERIFY="false"
+        case "${VERIFY_MODE}" in
+          true)
+            SHOULD_VERIFY="true"
+            ;;
+          false)
+            SHOULD_VERIFY="false"
+            ;;
+          auto)
+            if [ -z "${OFFBY_RELEASE_BASE_URL:-}" ] && is_attested_release_tag "${TAG}"; then
+              if command -v gh >/dev/null 2>&1 && [ -n "${INPUT_GITHUB_TOKEN:-}" ]; then
+                SHOULD_VERIFY="true"
+              else
+                echo "::warning title=offby::Skipping SLSA attestation check (gh CLI or github-token unavailable; set verify-attestation: true to require)."
+              fi
+            fi
+            ;;
+          *)
+            echo "::error title=offby::Invalid verify-attestation value: ${VERIFY_MODE} (must be auto, true, or false)"
+            exit 2
+            ;;
+        esac
+
+        if [ "${SHOULD_VERIFY}" = "true" ]; then
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::error title=offby::gh CLI is required when verify-attestation is true."
+            exit 2
+          fi
+          for artifact in "${DL_DIR}/checksums.txt" "${DL_DIR}/${ARCHIVE}"; do
+            GH_TOKEN="${INPUT_GITHUB_TOKEN:-}" gh attestation verify "${artifact}" \
+              --repo "fchimpan/offby" \
+              --signer-workflow "fchimpan/offby/.github/workflows/release.yml" \
+              --source-ref "refs/tags/${TAG}" \
+              --deny-self-hosted-runners >/dev/null
+          done
         fi
 
         if [ "${EXT}" = "zip" ]; then
