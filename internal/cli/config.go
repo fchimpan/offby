@@ -26,6 +26,7 @@ type Config struct {
 	Threshold          float64
 	SkipErrPropagation bool
 	Diff               string
+	Version            string
 }
 
 // ReportOptions projects Config onto report.Options.
@@ -36,6 +37,7 @@ func (c Config) ReportOptions() report.Options {
 		Verbose:   c.Verbose,
 		Cover:     c.Cover,
 		Threshold: c.Threshold,
+		Version:   c.Version,
 	}
 }
 
@@ -47,9 +49,9 @@ func (c Config) EffectiveFormat() report.Format {
 // ValidateConfig returns an error if any field has an invalid value.
 func ValidateConfig(c Config) error {
 	switch c.Format {
-	case "", report.FormatLint, report.FormatJSON, report.FormatGitHub:
+	case "", report.FormatLint, report.FormatJSON, report.FormatGitHub, report.FormatSARIF:
 	default:
-		return fmt.Errorf("-format must be one of: lint, json, github (got %q)", c.Format)
+		return fmt.Errorf("-format must be one of: lint, json, github, sarif (got %q)", c.Format)
 	}
 	if c.JSON && c.Format != "" && c.Format != report.FormatJSON {
 		return fmt.Errorf("-json cannot be combined with -format %s", c.Format)

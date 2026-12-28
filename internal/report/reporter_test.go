@@ -20,6 +20,7 @@ func TestReporter_InfoAlwaysUsesStderr(t *testing.T) {
 		{Format: FormatLint},
 		{JSON: true},
 		{Format: FormatGitHub},
+		{Format: FormatSARIF},
 	} {
 		var stdout, stderr bytes.Buffer
 		rep := NewReporter(cfg, &stdout, &stderr, "/")
@@ -94,6 +95,7 @@ func TestReporter_ProgressFunc_NonVerboseDataFormatsReturnNil(t *testing.T) {
 	for _, cfg := range []Options{
 		{JSON: true},
 		{Format: FormatGitHub},
+		{Format: FormatSARIF},
 	} {
 		var stdout, stderr bytes.Buffer
 		rep := NewReporter(cfg, &stdout, &stderr, "/")

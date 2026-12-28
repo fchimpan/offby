@@ -1,0 +1,335 @@
+name: 'offby — Go Test Linter & Boundary Verifier'
+description: 'Catch off-by-one boundary misses and weak assertions that go test -cover misses — with PR annotations, Step Summary, or SARIF.'
+author: 'fchimpan'
+
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+
+inputs:
+  targets:
+    description: 'Target Go package patterns or pinpoint file.go[:line[-end]] selectors (space- or newline-separated)'
+    required: false
+    default: './...'
+  working-directory:
+    description: 'Working directory relative to the repository root'
+    required: false
+    default: '.'
+  diff:
+    description: 'Git ref to lint only changed lines against ("auto" uses origin/<base_ref> on pull_request; "none" disables diff filtering)'
+    required: false
+    default: 'auto'
+  format:
+    description: 'Output format: github, sarif, json, or lint'
+    required: false
+    default: 'github'
+  sarif-file:
+    description: 'Output file path when format is "sarif" (relative paths resolve from GITHUB_WORKSPACE)'
+    required: false
+    default: 'offby.sarif'
+  cover:
+    description: 'Report baseline boundary coverage only and exit 0 (-cover)'
+    required: false
+    default: 'false'
+  threshold:
+    description: 'Minimum verified percentage (0-100; 0 fails on any gap)'
+    required: false
+    default: ''
+  issues-exit-code:
+    description: 'Exit code when test gaps are found or threshold is missed (0 or 1)'
+    required: false
+    default: '1'
+  timeout:
+    description: 'Time limit per package baseline and per test process (e.g. 30s, 3m)'
+    required: false
+    default: ''
+  args:
+    description: 'Additional CLI flags forwarded to offby (e.g. "-tags integration -short")'
+    required: false
+    default: ''
+  version:
+    description: 'offby version to run ("latest", a release tag like "v0.9.1", or "source" to build from this action checkout)'
+    required: false
+    default: 'latest'
+  github-token:
+    description: 'GitHub token used to resolve the latest release without API rate limits'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  sarif-file:
+    description: 'Path to the generated SARIF 2.1.0 file (populated when format is "sarif")'
+    value: ${{ steps.run.outputs.sarif-file }}
+  exit-code:
+    description: 'Numeric exit status returned by offby'
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install offby
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        if ! command -v go >/dev/null 2>&1; then
+          echo "::error title=offby::Go toolchain not found on PATH. Add actions/setup-go before fchimpan/offby."
+          exit 2
+        fi
+
+        case "${RUNNER_OS:-$(uname -s)}" in
+          Linux|linux)     GOOS="linux";   EXE="" ;;
+          macOS|Darwin)    GOOS="darwin";  EXE="" ;;
+          Windows|MINGW*|MSYS*|CYGWIN*) GOOS="windows"; EXE=".exe" ;;
+          *)
+            echo "::error title=offby::Unsupported runner OS: ${RUNNER_OS:-unknown}"
+            exit 2
+            ;;
+        esac
+
+        case "${RUNNER_ARCH:-$(uname -m)}" in
+          X64|x86_64|amd64)   GOARCH="amd64" ;;
+          ARM64|aarch64|arm64) GOARCH="arm64" ;;
+          *)
+            echo "::error title=offby::Unsupported runner architecture: ${RUNNER_ARCH:-unknown}"
+            exit 2
+            ;;
+        esac
+
+        INSTALL_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/offby-bin.XXXXXX")"
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+        REQ_VERSION="${INPUT_VERSION:-latest}"
+
+        if [ "${REQ_VERSION}" = "source" ]; then
+          (cd "${ACTION_PATH}" && go build -o "${INSTALL_DIR}/offby${EXE}" ./cmd/offby)
+          exit 0
+        fi
+
+        resolve_latest_tag() {
+          local tag=""
+          if [ -n "${INPUT_GITHUB_TOKEN:-}" ]; then
+            tag="$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${INPUT_GITHUB_TOKEN}" \
+              "https://api.github.com/repos/fchimpan/offby/releases/latest" 2>/dev/null \
+              | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+              | head -n 1 || true)"
+          fi
+          if [ -z "${tag}" ]; then
+            local eff_url
+            eff_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/fchimpan/offby/releases/latest" || true)"
+            case "${eff_url}" in
+              */releases/tag/*) tag="${eff_url##*/releases/tag/}" ;;
+            esac
+          fi
+          printf '%s' "${tag}"
+        }
+
+        TAG=""
+        if [ "${REQ_VERSION}" = "latest" ]; then
+          TAG="$(resolve_latest_tag)"
+          if [ -z "${TAG}" ]; then
+            echo "::error title=offby::Failed to resolve latest offby release tag from GitHub."
+            exit 2
+          fi
+        elif [[ "${REQ_VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          TAG="v${REQ_VERSION#v}"
+        else
+          GOBIN="${INSTALL_DIR}" go install "github.com/fchimpan/offby/cmd/offby@${REQ_VERSION}"
+          exit 0
+        fi
+
+        VER="${TAG#v}"
+        EXT="tar.gz"
+        if [ "${GOOS}" = "windows" ]; then
+          EXT="zip"
+        fi
+        ARCHIVE="offby_${VER}_${GOOS}_${GOARCH}.${EXT}"
+        BASE_URL="${OFFBY_RELEASE_BASE_URL:-https://github.com/fchimpan/offby/releases/download}/${TAG}"
+
+        DL_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/offby-dl.XXXXXX")"
+        trap 'rm -rf "${DL_DIR}"' EXIT
+
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${DL_DIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/checksums.txt" -o "${DL_DIR}/checksums.txt"
+
+        EXPECTED_SHA="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == ("*" f) { tolower_val = tolower($1); print tolower_val; exit }' "${DL_DIR}/checksums.txt")"
+        if [ -z "${EXPECTED_SHA}" ]; then
+          echo "::error title=offby::Checksum entry for ${ARCHIVE} not found in checksums.txt"
+          exit 2
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "${DL_DIR}/${ARCHIVE}" | awk '{ print tolower($1) }')"
+        elif command -v shasum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(shasum -a 256 "${DL_DIR}/${ARCHIVE}" | awk '{ print tolower($1) }')"
+        else
+          echo "::error title=offby::Neither sha256sum nor shasum is available to verify ${ARCHIVE}"
+          exit 2
+        fi
+
+        if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+          echo "::error title=offby::SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+          exit 2
+        fi
+
+        if [ "${EXT}" = "zip" ]; then
+          unzip -q "${DL_DIR}/${ARCHIVE}" -d "${DL_DIR}/extract"
+        else
+          mkdir -p "${DL_DIR}/extract"
+          tar -xzf "${DL_DIR}/${ARCHIVE}" -C "${DL_DIR}/extract"
+        fi
+
+        mv "${DL_DIR}/extract/offby${EXE}" "${INSTALL_DIR}/offby${EXE}"
+        chmod +x "${INSTALL_DIR}/offby${EXE}"
+
+    - name: Run offby
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_COVER: ${{ inputs.cover }}
+        INPUT_THRESHOLD: ${{ inputs.threshold }}
+        INPUT_ISSUES_EXIT_CODE: ${{ inputs.issues-exit-code }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_ARGS: ${{ inputs.args }}
+        GH_EVENT_NAME: ${{ github.event_name }}
+        GH_BASE_REF: ${{ github.base_ref }}
+        GH_REF: ${{ github.ref }}
+        GH_WORKSPACE: ${{ github.workspace }}
+      run: |
+        set -euo pipefail
+
+        ensure_merge_base() {
+          local ref="$1"
+          if git merge-base -- "${ref}" HEAD >/dev/null 2>&1; then
+            return 0
+          fi
+          local branch="${ref#origin/}"
+          if [ "${branch}" = "${ref}" ] || [ -z "${branch}" ]; then
+            return 0
+          fi
+          local head_ref="${GH_REF:-}"
+          local head_sha
+          head_sha="$(git rev-parse HEAD 2>/dev/null || true)"
+          if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+            git fetch --no-tags --depth=50 origin ${head_sha:+"${head_sha}"} ${head_ref:+"${head_ref}"} "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1 \
+              || git fetch --no-tags --depth=50 origin ${head_ref:+"${head_ref}"} "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1 \
+              || git fetch --no-tags --depth=50 origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1 || true
+          else
+            git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1 || true
+          fi
+          if git merge-base -- "${ref}" HEAD >/dev/null 2>&1; then
+            return 0
+          fi
+          if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+            git fetch --no-tags --deepen=200 origin ${head_sha:+"${head_sha}"} ${head_ref:+"${head_ref}"} "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1 \
+              || git fetch --no-tags --deepen=200 >/dev/null 2>&1 || true
+          fi
+          if git merge-base -- "${ref}" HEAD >/dev/null 2>&1; then
+            return 0
+          fi
+          if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+            git fetch --no-tags --unshallow origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1 \
+              || git fetch --no-tags --unshallow >/dev/null 2>&1 || true
+          fi
+        }
+
+        DIFF_REF=""
+        case "${INPUT_DIFF}" in
+          ""|none|false|off)
+            DIFF_REF=""
+            ;;
+          auto)
+            if [ -n "${GH_BASE_REF:-}" ] && { [ "${GH_EVENT_NAME:-}" = "pull_request" ] || [ "${GH_EVENT_NAME:-}" = "pull_request_target" ]; }; then
+              DIFF_REF="origin/${GH_BASE_REF}"
+            fi
+            ;;
+          *)
+            DIFF_REF="${INPUT_DIFF}"
+            ;;
+        esac
+
+        if [ -n "${DIFF_REF}" ]; then
+          ensure_merge_base "${DIFF_REF}"
+        fi
+
+        CMD_ARGS=()
+        FORMAT="${INPUT_FORMAT:-github}"
+        CMD_ARGS+=("-format" "${FORMAT}")
+
+        if [ -n "${DIFF_REF}" ]; then
+          CMD_ARGS+=("-diff" "${DIFF_REF}")
+        fi
+        if [ "${INPUT_COVER}" = "true" ]; then
+          CMD_ARGS+=("-cover")
+        fi
+        if [ -n "${INPUT_THRESHOLD}" ]; then
+          CMD_ARGS+=("-threshold" "${INPUT_THRESHOLD}")
+        fi
+        if [ -n "${INPUT_ISSUES_EXIT_CODE}" ]; then
+          CMD_ARGS+=("-issues-exit-code" "${INPUT_ISSUES_EXIT_CODE}")
+        fi
+        if [ -n "${INPUT_TIMEOUT}" ]; then
+          CMD_ARGS+=("-timeout" "${INPUT_TIMEOUT}")
+        fi
+        if [ -n "${INPUT_ARGS}" ]; then
+          # Intentional word-splitting so users can pass multiple flags like "-tags integration -short"
+          read -r -a EXTRA_ARGS <<< "${INPUT_ARGS}"
+          if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+            CMD_ARGS+=("${EXTRA_ARGS[@]}")
+          fi
+        fi
+
+        TARGETS_RAW="${INPUT_TARGETS:-./...}"
+        TARGET_LIST=()
+        while IFS= read -r line; do
+          if [ -n "${line}" ]; then
+            read -r -a line_parts <<< "${line}"
+            if [ "${#line_parts[@]}" -gt 0 ]; then
+              for part in "${line_parts[@]}"; do
+                if [ -n "${part}" ]; then
+                  TARGET_LIST+=("${part}")
+                fi
+              done
+            fi
+          fi
+        done <<< "${TARGETS_RAW}"
+        if [ "${#TARGET_LIST[@]}" -eq 0 ]; then
+          TARGET_LIST=("./...")
+        fi
+
+        CMD_ARGS+=("${TARGET_LIST[@]}")
+
+        EXIT_CODE=0
+        if [ "${FORMAT}" = "sarif" ]; then
+          SARIF_OUT="${INPUT_SARIF_FILE:-offby.sarif}"
+          case "${SARIF_OUT}" in
+            /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+            *)
+              if [ -n "${GH_WORKSPACE:-}" ]; then
+                SARIF_OUT="${GH_WORKSPACE}/${SARIF_OUT}"
+              else
+                SARIF_OUT="$(pwd)/${SARIF_OUT}"
+              fi
+              ;;
+          esac
+          mkdir -p "$(dirname "${SARIF_OUT}")"
+          offby "${CMD_ARGS[@]}" > "${SARIF_OUT}" || EXIT_CODE=$?
+          echo "sarif-file=${SARIF_OUT}" >> "${GITHUB_OUTPUT}"
+        else
+          offby "${CMD_ARGS[@]}" || EXIT_CODE=$?
+        fi
+
+        echo "exit-code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
+        exit "${EXIT_CODE}"

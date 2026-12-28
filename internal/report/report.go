@@ -21,6 +21,7 @@ const (
 	FormatLint   Format = "lint"
 	FormatJSON   Format = "json"
 	FormatGitHub Format = "github"
+	FormatSARIF  Format = "sarif"
 )
 
 // Options configures Reporter behavior.
@@ -30,6 +31,7 @@ type Options struct {
 	Verbose   bool
 	Cover     bool
 	Threshold float64
+	Version   string
 }
 
 // EffectiveFormat resolves the active output format, treating an empty Format
@@ -275,8 +277,12 @@ func (r *Reporter) Info() io.Writer {
 
 // DryRun emits discovered checks without running tests.
 func (r *Reporter) DryRun(points []linter.CheckPoint) {
-	if r.opts.EffectiveFormat() == FormatJSON {
+	switch r.opts.EffectiveFormat() {
+	case FormatJSON:
 		DryRunJSON(r.stdout, points, r.rpc)
+		return
+	case FormatSARIF:
+		WriteSARIFDryRun(r.stdout, points, r.rpc, r.opts.Version)
 		return
 	}
 	if len(points) == 0 {
@@ -292,6 +298,9 @@ func (r *Reporter) NoChecks() {
 	switch r.opts.EffectiveFormat() {
 	case FormatJSON:
 		WriteJSONSummary(r.stdout, &linter.Summary{}, r.rpc, true)
+	case FormatSARIF:
+		WriteSARIFSummary(r.stdout, &linter.Summary{}, r.rpc, r.opts.Threshold, r.opts.Version)
+		fmt.Fprintln(r.stderr, "offby: no checks found")
 	case FormatGitHub:
 		fmt.Fprintln(r.stderr, "offby: no checks found")
 		r.recordError(AppendGitHubStepSummary(os.Getenv("GITHUB_STEP_SUMMARY"), &linter.Summary{}, r.rpc))
@@ -311,7 +320,7 @@ func (r *Reporter) ProgressFunc() linter.ProgressFunc {
 		return func(res linter.Result, done, total int) {
 			enc.Encode(ToJSONResult(res, r.rpc))
 		}
-	case FormatGitHub:
+	case FormatGitHub, FormatSARIF:
 		return nil
 	default:
 		if r.opts.Verbose {
@@ -338,6 +347,9 @@ func (r *Reporter) Summary(s *linter.Summary) {
 	switch r.opts.EffectiveFormat() {
 	case FormatJSON:
 		WriteJSONSummary(r.stdout, s, r.rpc, !r.opts.Verbose)
+	case FormatSARIF:
+		WriteSARIFSummary(r.stdout, s, r.rpc, r.opts.Threshold, r.opts.Version)
+		WriteLintSummaryLine(r.stderr, s)
 	case FormatGitHub:
 		WriteGitHubAnnotations(r.stdout, s, r.rpc, r.opts.Threshold)
 		WriteLintSummaryLine(r.stderr, s)
@@ -406,6 +418,15 @@ func (r *Reporter) Coverage(s *linter.CoverageSummary) {
 			})
 		}
 		NewJSONEncoder(r.stdout).Encode(report)
+		return
+
+	case FormatSARIF:
+		WriteSARIFCoverage(r.stdout, s, r.rpc, r.opts.Version)
+		if s.Total == 0 {
+			fmt.Fprintln(r.stderr, "Boundary coverage: n/a (0/0)")
+		} else {
+			fmt.Fprintf(r.stderr, "Boundary coverage: %.1f%% (%d/%d)\n", 100*float64(s.Covered)/float64(s.Total), s.Covered, s.Total)
+		}
 		return
 
 	case FormatGitHub:

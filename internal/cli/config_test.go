@@ -106,6 +106,12 @@ func TestFormatValidationAndEffectiveFormat(t *testing.T) {
 			wantValid: true,
 		},
 		{
+			name:      "explicit -format sarif",
+			cfg:       Config{Workers: 1, Timeout: time.Second, Format: report.FormatSARIF},
+			wantFmt:   report.FormatSARIF,
+			wantValid: true,
+		},
+		{
 			name:      "-json with -format json is valid",
 			cfg:       Config{Workers: 1, Timeout: time.Second, JSON: true, Format: report.FormatJSON},
 			wantFmt:   report.FormatJSON,
@@ -124,10 +130,16 @@ func TestFormatValidationAndEffectiveFormat(t *testing.T) {
 			errSub:  "-json cannot be combined with -format github",
 		},
 		{
+			name:    "-json conflicts with -format sarif",
+			cfg:     Config{Workers: 1, Timeout: time.Second, JSON: true, Format: report.FormatSARIF},
+			wantFmt: report.FormatSARIF,
+			errSub:  "-json cannot be combined with -format sarif",
+		},
+		{
 			name:    "unknown format rejected",
 			cfg:     Config{Workers: 1, Timeout: time.Second, Format: "xml"},
 			wantFmt: "xml",
-			errSub:  "-format must be one of: lint, json, github",
+			errSub:  "-format must be one of: lint, json, github, sarif",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

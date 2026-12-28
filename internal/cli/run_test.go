@@ -335,6 +335,47 @@ func TestRun_JSON_Summary(t *testing.T) {
 	}
 }
 
+func TestRun_SARIF_EndToEnd(t *testing.T) {
+	chdir(t, "../../testdata/project")
+
+	var stdout, stderr bytes.Buffer
+	err := Run(context.Background(), []string{"-format", "sarif", "-workers", "2", "./..."}, &stdout, &stderr)
+	if !errors.Is(err, ErrGapsFound) {
+		t.Fatalf("expected ErrGapsFound, got %v\nstderr: %s", err, stderr.String())
+	}
+
+	var doc struct {
+		Version string `json:"version"`
+		Runs    []struct {
+			Tool struct {
+				Driver struct {
+					Name  string `json:"name"`
+					Rules []struct {
+						ID string `json:"id"`
+					} `json:"rules"`
+				} `json:"driver"`
+			} `json:"tool"`
+			Results []struct {
+				RuleID    string `json:"ruleId"`
+				RuleIndex int    `json:"ruleIndex"`
+				Level     string `json:"level"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("invalid SARIF output: %v\nraw:\n%s", err, stdout.String())
+	}
+	if doc.Version != "2.1.0" || len(doc.Runs) != 1 || doc.Runs[0].Tool.Driver.Name != "offby" {
+		t.Fatalf("unexpected SARIF header: %+v", doc)
+	}
+	if len(doc.Runs[0].Results) == 0 {
+		t.Fatal("expected SARIF results for testdata/project gaps")
+	}
+	if strings.Contains(stdout.String(), "offby: discovered") {
+		t.Error("SARIF stdout must not contain progress logs")
+	}
+}
+
 func TestRun_JSON_Verbose_NDJSON(t *testing.T) {
 	chdir(t, "../../testdata/project")
 

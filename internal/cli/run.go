@@ -92,7 +92,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	runFlag := fs.String("run", "", "regexp to pass to go test -run")
 	tagsFlag := fs.String("tags", "", "comma-separated build tags to pass to go list and go test")
 	shortFlag := fs.Bool("short", false, "pass -test.short to test binaries")
-	formatFlag := fs.String("format", "", "output format: lint, json, github (default: lint)")
+	formatFlag := fs.String("format", "", "output format: lint, json, github, sarif (default: lint)")
 	jsonOutput := fs.Bool("json", false, "shorthand for -format json")
 	cover := fs.Bool("cover", false, "report boundary coverage and stop after baseline")
 	dryRun := fs.Bool("dry-run", false, "list discovered checks without running tests")
@@ -122,8 +122,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%w: -issues-exit-code must be 0 or 1, got %d", ErrInvalidConfig, *issuesExitCode)
 	}
 
+	v, c, d := resolveVersion()
 	if *showVersion {
-		v, c, d := resolveVersion()
 		if c != "none" {
 			_, err := fmt.Fprintf(stdout, "offby %s (commit: %s, built: %s)\n", v, c, d)
 			return err
@@ -154,6 +154,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Threshold:          *threshold,
 		SkipErrPropagation: *skipErrPropagation,
 		Diff:               *diffBase,
+		Version:            v,
 	}
 
 	err := run(ctx, cfg, stdout, stderr)
