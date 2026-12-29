@@ -381,34 +381,163 @@ func TestInteractiveSummaryWithoutGaps(t *testing.T) {
 }
 
 func TestInteractiveEvidence(t *testing.T) {
+	const weakHint = "  Hint: Assert the affected return value or side effect, or add //offby:skip if equivalent.\n\n"
+	expr32 := strings.Repeat("x", 32)
+	expr33 := strings.Repeat("y", 33)
+
 	for _, tc := range []struct {
 		name   string
+		point  linter.CheckPoint
 		result linter.Result
 		want   string
 	}{
-		{"missing samples", linter.Result{Reason: linter.ReasonBoundaryMiss,
-			Boundary: &linter.Boundary{LHS: "age", RHS: "18"}},
-			"[boundary-miss] age == 18 never tested\n\n"},
-		{"missing flip", linter.Result{Reason: linter.ReasonWeakAssertion},
-			"[weak-assertion] changing == to != still passes\n  Hint: Check the return value or side effect.\n\n"},
-		{"flip with location", linter.Result{Reason: linter.ReasonWeakAssertion,
-			Flips: []linter.Flip{{Test: "TestAuth", File: "/auth_test.go", Line: 8}}},
-			"[weak-assertion] changing == to != still passes\n  Flipped in: TestAuth auth_test.go:8\n  Hint: Check the return value or side effect.\n\n"},
-		{"unnamed test", linter.Result{Reason: linter.ReasonWeakAssertion,
-			Flips: []linter.Flip{{File: "/auth_test.go", Line: 8}}},
-			"[weak-assertion] changing == to != still passes\n  Flipped in: auth_test.go:8\n  Hint: Check the return value or side effect.\n\n"},
-		{"unknown site", linter.Result{Reason: linter.ReasonWeakAssertion,
-			Flips: []linter.Flip{{Original: true}}},
-			"[weak-assertion] changing == to != still passes\n  Hint: Check the return value or side effect.\n\n"},
+		{
+			name:   "missing samples",
+			result: linter.Result{Reason: linter.ReasonBoundaryMiss, Boundary: &linter.Boundary{LHS: "age", RHS: "18"}},
+			want:   "[boundary-miss] age == 18 never tested\n\n",
+		},
+		{
+			name: "multi-site boundary-miss deduplicates and caps at 3",
+			result: linter.Result{
+				Reason: linter.ReasonBoundaryMiss,
+				Boundary: &linter.Boundary{
+					LHS: "age", RHS: "18",
+					Tests: []linter.TestSite{
+						{},
+						{Test: "TestA", File: "/a_test.go", Line: 0},
+						{Test: "TestA", File: "/a_test.go", Line: 0},
+						{Test: "TestB", File: "/a_test.go", Line: 1},
+						{Test: "", File: "/a_test.go", Line: 9},
+						{Test: "TestD", File: "/a_test.go", Line: 15},
+					},
+				},
+			},
+			want: "[boundary-miss] age == 18 never tested\n  Reached by: TestA, TestB a_test.go:1, a_test.go:9 (+1 more)\n\n",
+		},
+		{
+			name: "exact 3 boundary-miss sites has no +more suffix",
+			result: linter.Result{
+				Reason: linter.ReasonBoundaryMiss,
+				Boundary: &linter.Boundary{
+					LHS: "age", RHS: "18",
+					Tests: []linter.TestSite{
+						{Test: "Test1", File: "/a_test.go", Line: 1},
+						{Test: "Test2", File: "/a_test.go", Line: 2},
+						{Test: "Test3", File: "/a_test.go", Line: 3},
+					},
+				},
+			},
+			want: "[boundary-miss] age == 18 never tested\n  Reached by: Test1 a_test.go:1, Test2 a_test.go:2, Test3 a_test.go:3\n\n",
+		},
+		{
+			name:   "missing flip",
+			result: linter.Result{Reason: linter.ReasonWeakAssertion},
+			want:   "[weak-assertion] changing == to != still passes\n" + weakHint,
+		},
+		{
+			name: "flip with location",
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Test: "TestAuth", File: "/auth_test.go", Line: 8, Original: true, Flipped: false}},
+			},
+			want: "[weak-assertion] changing == to != still passes\n  Flipped in: TestAuth auth_test.go:8 (true -> false)\n" + weakHint,
+		},
+		{
+			name:  "ordered flip with literal operand avoids repeating value",
+			point: linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: ">= to >", LHSExpr: "age", RHSExpr: "18"},
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Test: "TestAdult", File: "/adult_test.go", Line: 12, Original: true, Flipped: false, Value: "18"}},
+			},
+			want: "[weak-assertion] changing >= to > still passes\n  Flipped in: TestAdult adult_test.go:12 (age == 18, true -> false)\n" + weakHint,
+		},
+		{
+			name:  "ordered flip with .0 float literal matches formatted integer string",
+			point: linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: "<= to <", LHSExpr: "18.0", RHSExpr: "score"},
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Test: "TestScore", File: "/score_test.go", Line: 5, Original: true, Flipped: false, Value: "18"}},
+			},
+			want: "[weak-assertion] changing <= to < still passes\n  Flipped in: TestScore score_test.go:5 (18.0 == score, true -> false)\n" + weakHint,
+		},
+		{
+			name:  "ordered flip with dynamic variable shows evaluated value",
+			point: linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: ">= to >", LHSExpr: "retries", RHSExpr: "maxRetries"},
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Test: "TestRetry", File: "/retry_test.go", Line: 19, Original: false, Flipped: true, Value: "3"}},
+			},
+			want: "[weak-assertion] changing >= to > still passes\n  Flipped in: TestRetry retry_test.go:19 (retries == maxRetries = 3, false -> true)\n" + weakHint,
+		},
+		{
+			name:  "ordered flip truncates operand expression above 32 runes",
+			point: linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: "> to >=", LHSExpr: expr32, RHSExpr: expr33},
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Test: "TestLong", File: "/long_test.go", Line: 4, Original: false, Flipped: true, Value: "9"}},
+			},
+			want: "[weak-assertion] changing > to >= still passes\n  Flipped in: TestLong long_test.go:4 (" + expr32 + " == " + strings.Repeat("y", 29) + "... = 9, false -> true)\n" + weakHint,
+		},
+		{
+			name: "ordered flip without operand expressions falls back to bare value",
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Test: "TestBare", Original: true, Flipped: false, Value: "42"}},
+			},
+			want: "[weak-assertion] changing == to != still passes\n  Flipped in: TestBare (42, true -> false)\n" + weakHint,
+		},
+		{
+			name: "multiple flip sites deduplicate and cap at 3",
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips: []linter.Flip{
+					{Test: "Test1", File: "/auth_test.go", Line: 1, Original: true, Flipped: false},
+					{Test: "Test1", File: "/auth_test.go", Line: 1, Original: true, Flipped: false},
+					{Test: "Test2", File: "/auth_test.go", Line: 2, Original: false, Flipped: true},
+					{Test: "Test3", File: "/auth_test.go", Line: 3, Original: true, Flipped: false},
+					{Test: "Test4", File: "/auth_test.go", Line: 4, Original: false, Flipped: true},
+				},
+			},
+			want: "[weak-assertion] changing == to != still passes\n  Flipped in: Test1 auth_test.go:1 (true -> false), Test2 auth_test.go:2 (false -> true), Test3 auth_test.go:3 (true -> false) (+1 more)\n" + weakHint,
+		},
+		{
+			name: "unnamed test",
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{File: "/auth_test.go", Line: 8}},
+			},
+			want: "[weak-assertion] changing == to != still passes\n  Flipped in: auth_test.go:8 (false -> true)\n" + weakHint,
+		},
+		{
+			name: "unknown site shows flip direction",
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Original: true}, {Original: true}},
+			},
+			want: "[weak-assertion] changing == to != still passes\n  Flipped: true -> false\n" + weakHint,
+		},
+		{
+			name:  "unknown site with ordered value shows boundary and direction",
+			point: linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: ">= to >", LHSExpr: "n", RHSExpr: "limit"},
+			result: linter.Result{
+				Reason: linter.ReasonWeakAssertion,
+				Flips:  []linter.Flip{{Original: true, Flipped: false, Value: "5"}},
+			},
+			want: "[weak-assertion] changing >= to > still passes\n  Flipped: n == limit = 5 (true -> false)\n" + weakHint,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			rep := NewReporter(Options{}, &out, io.Discard, "/")
 			rep.stdoutTTY = true
-			tc.result.Point = linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: "== to !="}
+			if tc.point.File == "" {
+				tc.result.Point = linter.CheckPoint{File: "/a.go", Line: 2, Column: 3, Desc: "== to !="}
+			} else {
+				tc.result.Point = tc.point
+			}
 			rep.ProgressFunc()(tc.result, 1, 1)
 			if got := out.String(); got != "a.go:2:3: "+tc.want {
-				t.Fatalf("got %q, want diagnostic ending with %q", got, tc.want)
+				t.Fatalf("got:\n%q\nwant:\n%q", got, "a.go:2:3: "+tc.want)
 			}
 		})
 	}

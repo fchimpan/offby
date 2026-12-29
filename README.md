@@ -35,7 +35,7 @@ offby: 1 checks passed (0 gaps) in 9ms
 - **Runtime value & test-site hints, not guesswork** — Reports the exact boundary value missing and which test to update (`boundary age == 18 was never tested (saw age = 10, 25) in TestIsAdult (adult_test.go:8)`) or the exact test and line where a condition flipped yet passed (`flipped in TestCheckAccess (auth_test.go:24, true -> false)`).
 - **Pinpoint `file.go:line` targets** — Lint an entire repo (`./...`), only changed lines (`-diff origin/main`), a single file (`calc.go`), or one line (`calc.go:18`).
 - **High signal, zero config** — Targets only comparison boundaries (`>`, `>=`, `<`, `<=`) and equality checks (`==`, `!=`). Automatically skips generated code, constant checks, equivalent clamps/min-max (`if x < y { x = y }`), and idiomatic error propagation (`if err != nil { return err }`).
-- **Built for PRs, Code Scanning & AI coding agents** — Official 2-line GitHub Action (`uses: fchimpan/offby@v0.11.1`), native GitHub Actions annotations + `$GITHUB_STEP_SUMMARY` (`-format github`), SARIF 2.1.0 (`-format sarif`) for GitHub Code Scanning & IDE viewers, JSON/NDJSON (`-format json`), and a ready-to-use Agent Skill ([`skills/offby/SKILL.md`](skills/offby/SKILL.md)).
+- **Built for PRs, Code Scanning & AI coding agents** — Official 2-line GitHub Action (`uses: fchimpan/offby@v0.12.0`), native GitHub Actions annotations + `$GITHUB_STEP_SUMMARY` (`-format github`), SARIF 2.1.0 (`-format sarif`) for GitHub Code Scanning & IDE viewers, JSON/NDJSON (`-format json`), and a ready-to-use Agent Skill ([`skills/offby/SKILL.md`](skills/offby/SKILL.md)).
 - **Non-destructive & zero dependencies** — Uses Go's `-overlay` flag and standard library only; your source files are never modified.
 
 ---
@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: fchimpan/offby@v0.11.1
+      - uses: fchimpan/offby@v0.12.0
 ```
 
 `fchimpan/offby` pins the downloaded binary to the exact immutable release tag referenced by `uses:` (or commit SHA via `gh actions-lock` / Dependabot), verifies both its SHA-256 checksum and GitHub SLSA build provenance attestation (`gh attestation verify`), automatically scopes PR runs to lines changed against `origin/${{ github.base_ref }}` (even on shallow checkouts without `fetch-depth: 0`), places inline annotations directly on the PR diff, and writes a Markdown report to `$GITHUB_STEP_SUMMARY`.
@@ -92,7 +92,7 @@ To upload findings to **GitHub Code Scanning** (or VS Code SARIF Viewer) via SAR
 
 ```yaml
       - uses: actions/checkout@v4
-      - uses: fchimpan/offby@v0.11.1
+      - uses: fchimpan/offby@v0.12.0
         with:
           format: sarif
           issues-exit-code: '0'
@@ -178,7 +178,17 @@ offby -format sarif ./... > offby.sarif
 
 ### Example Output
 
-**Default (`-format lint`)** prints each finding to stdout as its check finishes. Findings appear in completion order, which can vary between runs. Successful checks stay silent. In a terminal, offby shows the source and highlights the comparison. The progress line updates on stderr after each check. It shows the number of completed checks, the gap count, and elapsed time since verification started.
+**Default (`-format lint`)** prints each finding to stdout as its check finishes. Findings appear in completion order, which can vary between runs. Successful checks stay silent. In a terminal, offby shows the source, highlights the comparison, and attributes the exact boundary or boolean flip site:
+
+```text
+handler.go:44:9: [weak-assertion] changing >= to > still passes
+  if retries >= maxRetries {
+             ^^
+  Flipped in: TestRetry handler_test.go:19 (retries == maxRetries = 3, true -> false)
+  Hint: Assert the affected return value or side effect, or add //offby:skip if equivalent.
+```
+
+The progress line updates on stderr after each check. It shows the number of completed checks, the gap count, and elapsed time since verification started.
 
 ```text
 offby: 312/510 (61%) | gaps: 3 | 2m14s
@@ -315,7 +325,7 @@ Like `go test` in package list mode, `offby` automatically caches verified packa
 - `offby -format sarif` — Emits an OASIS SARIF 2.1.0 log on `stdout` (progress/summary on `stderr`) with rule metadata (`boundary-miss`, `weak-assertion`, `uncovered`, `no-tests`), UTF-16 code-unit column regions, source snippets, and `relatedLocations` linking each gap directly to the reaching or flipped `TestXxx` site in `*_test.go`.
 - Gaps use level `"error"` by default, or `"warning"` when `-threshold` is satisfied or when auditing with `offby -cover -format sarif`.
 
-### GitHub Action Inputs (`fchimpan/offby@v0.11.1`)
+### GitHub Action Inputs (`fchimpan/offby@v0.12.0`)
 
 | Input | Default | Description |
 |---|---|---|
@@ -329,7 +339,7 @@ Like `go test` in package list mode, `offby` automatically caches verified packa
 | `issues-exit-code` | `1` | Exit code when gaps exist (`0` to report without failing CI) |
 | `timeout` | | Per-package baseline and per-test timeout ceiling (e.g. `30s`, `3m`) |
 | `args` | | Additional flags forwarded to `offby` (e.g. `-tags integration -short`) |
-| `version` | `auto` | Matches the pinned `uses:` release tag / commit SHA automatically (or set `v0.11.1`, `latest`, `source`) |
+| `version` | `auto` | Matches the pinned `uses:` release tag / commit SHA automatically (or set `v0.12.0`, `latest`, `source`) |
 | `verify-attestation` | `auto` | Verify GitHub SLSA build provenance attestation (`auto`, `true`, or `false`) |
 
 ---

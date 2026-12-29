@@ -400,9 +400,13 @@ func collectRelatedLocations(r linter.Result, rpc *RelPathCache) []sarifRelatedL
 			continue
 		}
 		seen[key] = true
-		label := fmt.Sprintf("Flipped (%t -> %t)", f.Original, f.Flipped)
+		detail := fmt.Sprintf("%t -> %t", f.Original, f.Flipped)
+		if f.Value != "" {
+			detail = fmt.Sprintf("%s, %s", f.Value, detail)
+		}
+		label := fmt.Sprintf("Flipped (%s)", detail)
 		if f.Test != "" {
-			label = fmt.Sprintf("Flipped in %s (%t -> %t)", f.Test, f.Original, f.Flipped)
+			label = fmt.Sprintf("Flipped in %s (%s)", f.Test, detail)
 		}
 		out = append(out, sarifRelatedLocation{
 			ID:      len(out) + 1,

@@ -96,6 +96,7 @@ func TestReporter_SARIFFormat_SummaryAndRelatedLocations(t *testing.T) {
 					{Test: "TestAuth", File: "/repo/pkg/auth_test.go", Line: 1, Original: true, Flipped: false},
 					{Test: "TestAuth", File: "/repo/pkg/auth_test.go", Line: 1, Original: false, Flipped: true}, // duplicate ignored
 					{Test: "", File: "/repo/pkg/auth_test.go", Line: 15, Original: false, Flipped: true},
+					{Test: "TestBound", File: "/repo/pkg/auth_test.go", Line: 22, Original: true, Flipped: false, Value: "3"},
 					{Test: "NoLine", File: "/repo/pkg/auth_test.go", Line: 0},
 					{Test: "NoFile", File: "", Line: 10},
 				},
@@ -187,7 +188,10 @@ func TestReporter_SARIFFormat_SummaryAndRelatedLocations(t *testing.T) {
 	if reg1 == nil || reg1.StartColumn != 1 || reg1.EndColumn != 3 {
 		t.Errorf("unexpected r1 region: %+v", reg1)
 	}
-	if len(r1.RelatedLocations) != 2 || r1.RelatedLocations[0].Message.Text != "Flipped in TestAuth (true -> false)" || r1.RelatedLocations[1].Message.Text != "Flipped (false -> true)" {
+	if len(r1.RelatedLocations) != 3 ||
+		r1.RelatedLocations[0].Message.Text != "Flipped in TestAuth (true -> false)" ||
+		r1.RelatedLocations[1].Message.Text != "Flipped (false -> true)" ||
+		r1.RelatedLocations[2].Message.Text != "Flipped in TestBound (3, true -> false)" {
 		t.Errorf("unexpected r1 relatedLocations: %+v", r1.RelatedLocations)
 	}
 
