@@ -48,7 +48,7 @@ inputs:
     required: false
     default: ''
   version:
-    description: 'offby version to run ("auto" matches the pinned action release tag or builds from local checkout, "latest", a release tag like "v0.12.0", or "source")'
+    description: 'offby version to run ("auto" matches the pinned action release tag or resolves latest, "latest", an explicit release tag, or "source")'
     required: false
     default: 'auto'
   verify-attestation:
